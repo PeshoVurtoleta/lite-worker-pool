@@ -32,6 +32,10 @@ maintainer.
 
 ## Track S -- SharedArrayBuffer transport (proposal, not scheduled)
 
+**Sequencing (maintainer, 2026-10-18):** the lite-signal 1.6.0 release has the highest
+priority. Track S does not start before it ships, and it is blocked on lite-worker
+track M in any case. Suite-wide order: `../Research/SUMMARY.md` section 1 (wave 5).
+
 ### Problem (already disclosed by this package)
 
 - Results come back as transferred ArrayBuffers: a per-worker scratch buffer
