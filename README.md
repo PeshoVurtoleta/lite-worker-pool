@@ -172,8 +172,10 @@ What it guarantees:
   executing cannot be interrupted inside the thread: it rejects at once with `LWP_ABORTED`, its late result is
   discarded, and its slot frees when the worker replies.
 - **Two completion paths.** `submit()` returns a Promise (one per job, like any async API). `post(i, value, tag)`
-  plus the `onSettle(i, tag, ok, value, code)` option allocates nothing in this package's code per job -- measured
-  `0.00 B/op` over the loopback (torture TS5).
+  plus the `onSettle(i, tag, ok, value, code)` option creates no Promise and no closure per job, and nothing it
+  creates is kept: `0.00 B/op` retained over the loopback (torture TS5). That gate sees memory that is KEPT, not
+  memory that is allocated and collected again; over real threads each reply also needs one new `Float64Array`
+  view (see "What a job costs in memory" in the design notes).
 - **Codes, not messages:** every error carries `code` -- `LWP_INDEX`, `LWP_ARGUMENT`, `LWP_OPTION`,
   `LWP_TRANSPORT`, `LWP_NOT_READY`, `LWP_WORKER_DOWN`, `LWP_QUEUE_FULL`, `LWP_TRANSFORM`, `LWP_ABORTED`,
   `LWP_DISPOSED`.
@@ -313,13 +315,33 @@ One `createWorkerPool` allocates everything it will ever need at construction: N
 | `stats()`                        | 1 small snapshot object per call (cold) |
 | `createWorkerPool`               | once, at construction (all scratch + workers, then reused) |
 
-**What the transport itself costs (outside this package's code).** Node's `MessagePort` allocates on the main
-thread for every message received -- the message event and the deserialized buffer object. Measured with
-`--trace-gc` at a pinned 1 MB semi-space, 400k jobs: **~1.06 KB/job on Node 26.8, ~1.44 KB/job on Node 22.23**
-(plus ~0.13 KB for the view over the returned buffer). It is transient (collected by minor GCs, never retained)
-and it applies to `map()` and `createWorkerSet` alike; the gates above measure this package's own dispatch path
-over an in-process loopback, where it does not appear. Removing it would take a SharedArrayBuffer ring (Node
-always; browsers only when cross-origin isolated) -- not shipped.
+**What a job costs in memory (mostly outside this package's code).** Node's `MessagePort` allocates for every
+message, on both sides. JS heap bytes per job, main thread and workers read apart:
+
+| Per job (no work in the transform)              | Node 26.8.2, main | workers | Node 22.23.4, main | workers |
+| ----------------------------------------------- | ----------------- | ------- | ------------------ | ------- |
+| the bare message there and back, no pool code   | 363 B             | 449 B   | 479 B              | 600 B   |
+| `createWorkerSet`, `post()` + `onSettle`, 2 slots | 448 B           | 601 B   | 596 B              | 754 B   |
+| `map()`, results array included                 | 465 B             | 601 B   | 600 B              | 777 B   |
+
+In every row the worker makes one view over the buffer to read the job and write the result; the workers' columns
+include it.
+
+So about 80% of the main thread's bytes are the transport's; the rest is about the size of the one view over the
+returned buffer. All of it is transient (collected by minor GCs, not retained). The gates in this package measure
+its own dispatch path over an in-process loopback: Node's part does not exist there, and the pool's own part is not
+seen because it is not kept. The table uses the thinnest `spawn` that works; another one adds what its handlers
+allocate (the set-mode one in `test/torture` adds 96 B). `submit()` adds its Promise and the functions around it:
+about 625 B per job in the E12 prototype on Node 26, the caller's `.then()` included.
+
+*How it was measured (reported, not gated): 2026-12-22, Apple M4 Pro, 12 cores, shared host (load 3.5 to 5.6);
+4 `worker_threads` workers, 60,000 jobs after 20,000 warm-up jobs; heap used after minus before with a 256 MB
+semi-space, so no GC ran in between; 3 runs per row, equal within 2 B. Memory outside the JS heap is not counted.
+Release 1.1.0 said ~1.06 KB (Node 26) and ~1.44 KB (Node 22) for the main thread; those figures were too
+high for one thread ([`research/worker-set.md`](./research/worker-set.md), E10).*
+
+A SharedArrayBuffer lane lowers this but does not remove it, because each wait allocates too. It
+was built as a prototype, measured and parked ([`research/worker-set.md`](./research/worker-set.md), E12); it is not shipped.
 
 The transient per-hop view header is the ring's only per-hop cost -- the same one lite-worker's frame pool pays, because a transfer mints a fresh `ArrayBuffer` identity each hop, so the view cannot be cached across the boundary. It is transient garbage, not retained.
 
@@ -352,8 +374,8 @@ Wall-clock scales with core count for CPU-bound transforms: the queue keeps ever
 
 ```bash
 npm test          # 45 node:test cases (contract + boundary + fail-closed surface)
-npm run torture   # @zakkster/lite-leak + lite-gc-profiler: real-thread conservation + 0 B/op
-npm run torture:set  # createWorkerSet over real threads: conservation, isolation, FIFO, respawn, 0 B/op
+npm run torture   # @zakkster/lite-leak + lite-gc-profiler: real-thread conservation; 0 B/op retained over the loopback
+npm run torture:set  # createWorkerSet over real threads: conservation, isolation, FIFO, respawn; 0 B/op retained over the loopback
 npm run gate      # the fast per-item retention gate
 npm run check     # node --check + tsc --strict on the .d.ts
 npm run soak      # the torture suite (extended)
@@ -377,7 +399,7 @@ The set-mode suite (`test/torture-set.mjs`) runs over real `node:worker_threads`
 - **TS2 crash + respawn** -- a thread that exits takes only its worker down; then 50 kill/respawn cycles.
 - **TS3 hung worker** -- a job stuck in the thread shows up in `busySince`; `kill` + `respawn` recover.
 - **TS4 control values** -- reach only their worker and survive respawn.
-- **TS5 retention** -- the `post`/`onSettle` hop at `0.00 B/op` (measureOps), 1000 respawns, and 1024 create/dispose cycles with a finalization residual `<= 16`.
+- **TS5 retention** -- over the loopback, the `post`/`onSettle` hop at `0.00 B/op` retained (measureOps; it does not see garbage that is collected again), 1000 respawns, and 1024 create/dispose cycles with a finalization residual `<= 16`.
 - **TS9 controls** -- a dropped reply and out-of-order replies both fail TS0; `TORTURE_BREAK=set-drop|set-reorder|set-leak` breaks the real tier (each exits non-zero).
 
 ---
@@ -387,7 +409,7 @@ The set-mode suite (`test/torture-set.mjs`) runs over real `node:worker_threads`
 - **Not a replacement for `@zakkster/lite-worker`.** The core is one persistent off-thread loop with a clean main thread (frameChannel, adoptCanvas, RPC). The pool is a batch fanned across cores. The pool depends on the core; the core never depends on the pool. Use the core for a long-lived single worker.
 - **Not a general RPC or actor system.** There is no `call`, no general message protocol, no bidirectional streaming. One transform, applied to numbers, results back (`createWorkerSet` adds per-worker control values, not RPC). For request/response to a single worker, use the core's `call`/`post`/`on`.
 - **Not for non-numeric payloads out of the box.** The zero-copy scratch protocol moves `Float64` values. Items and results are numbers; extend the protocol yourself for structured payloads.
-- **Not a SharedArrayBuffer pool.** It uses transfer semantics only -- no cross-origin isolation, no COOP/COEP required. (The core's frameChannel has an opt-in shared mode; the pool does not.)
+- **Not a SharedArrayBuffer pool.** It uses transfer semantics only -- no cross-origin isolation, no COOP/COEP required. (The core has shared-memory modes, `frameChannel` and `mailbox()` (from 1.5.0); the pool does not use them. Shared lanes for `createWorkerSet` were tried and parked: [`research/worker-set.md`](./research/worker-set.md), E12.)
 - **Not a task scheduler.** No priorities and no retry policy. `map()` runs one batch at a time, to completion or reject; `createWorkerSet` adds per-job abort and a capped queue, but choosing the worker is the caller's job (or a load balancer's) -- the set never steals work between workers, which would break per-key placement.
 - **Not a GUI or a benchmark harness.** Bring your own workload and your own measurement; the pool is the fan-out kernel underneath.
 
