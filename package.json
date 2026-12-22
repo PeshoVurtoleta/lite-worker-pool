@@ -23,7 +23,7 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "test": "node --test test/WorkerPool.test.js test/WorkerSet.test.js",
+    "test": "node --test test/WorkerPool.test.js test/WorkerSet.test.js test/MapSettle.test.js",
     "check": "node --check WorkerPool.js && tsc --noEmit --strict WorkerPool.d.ts",
     "gate": "node --expose-gc bench/gc-gate.mjs",
     "torture": "node --expose-gc test/torture.mjs",

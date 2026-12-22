@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `map()` copies the items when it is called, so changing the array afterwards no longer changes the batch. This
+  costs 8 bytes per item per batch.
+
+### Fixed
+
+- `map()`, an item whose conversion to a number throws (`1n`, a Symbol, a `valueOf` that throws): in 1.1.0 one of
+  the first items rejected the batch and every later `map()` said "already in progress"; a later item left `map()`
+  pending for ever with an uncaught error. Now `map()` rejects, nothing is sent and the pool stays usable.
+- `map()`, a send that throws: in 1.1.0 at the start of a batch `map()` rejected and every later `map()` said
+  "already in progress"; later in the batch `map()` never settled and the error was uncaught. Now the batch
+  rejects with an error and the pool is poisoned, as after any worker error.
+- `map()`, a `length` too large to allocate, or a `length` getter that throws: in 1.1.0 `map()` threw
+  synchronously. Now it rejects and the pool stays usable.
+- `map()`, a `length` getter that calls `map()`: in 1.1.0 the inner call was accepted and broke the outer
+  batch. Now the inner call rejects with "already in progress" and the outer batch is right.
+- `map()`, a worker message that cannot be read (its size is no multiple of 8 bytes): in 1.1.0 an uncaught error.
+  Now the batch rejects and the pool is poisoned.
+- `map()`, after a worker error without a readable text (its message is a Symbol): in 1.1.0 `map()` threw
+  synchronously. Now it rejects.
+- `map()` called from inside a synchronous transport's `send`, right after the last reply of a batch: in 1.1.0 the
+  new batch could get wrong results. Now they are right.
+- `createWorkerPool()`, a constructor that throws: in 1.1.0 the workers already started kept running (also with
+  `scratchBytes: 20`). Now they are terminated first, and a `scratchBytes` that cannot be used throws before any
+  worker is started.
+
 ### Fixed (docs and comments; no code change)
 
 - The bytes a job costs on the main thread were published too high. Re-measured with each thread read by itself:

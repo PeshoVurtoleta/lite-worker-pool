@@ -10,8 +10,8 @@
  * The per-item dispatch path is allocation-free: one transferable scratch
  * ArrayBuffer per worker, allocated once at construction, ping-ponged in/out
  * (like lite-worker's frame pool) and a single reused transfer list. `map()`
- * itself allocates the results array + one Promise per batch (cold); the loop
- * that feeds items to workers does not.
+ * itself allocates a private copy of the items, the results array and one Promise
+ * per batch (cold); the loop that feeds items to workers does not.
  *
  * The pool logic is transport-agnostic: `opts.spawn` injects a worker factory
  * returning `{ send, onRaw, onError, terminate }` (the raw surface of a lite-worker
@@ -182,31 +182,41 @@ class Pool {
     // buffer ping-pongs main<->worker via transfer and always comes to rest back
     // at its worker, so the buffer count is conserved at exactly `size`.
     this._workers = [];
-    for (let i = 0; i < this._size; i++) {
-      const scratch = new ArrayBuffer(this._scratchBytes);
-      const transport = spawn({
-        workerFn: workerFn,
-        index: i,
-        name: this._name,
-        scratchBytes: this._scratchBytes,
-      });
-      const w = {
-        transport: transport,
-        scratch: scratch,               // owned buffer when idle; null when in flight
-        view: new Float64Array(scratch),
-        jobs: 0,                         // jobs this worker has completed (saturation proof)
-        off: null,
-        offError: null,
-      };
-      const self = this;
-      w.off = transport.onRaw(function (buf) { self._onResult(w, buf); });
-      // onError is part of the PoolWorker contract; guard so an older injected
-      // factory that omits it does not crash construction (it just cannot report
-      // worker deaths, which is the injector's responsibility).
-      if (typeof transport.onError === "function") {
-        w.offError = transport.onError(function (err) { self._onWorkerError(err); });
+    try {
+      for (let i = 0; i < this._size; i++) {
+        const scratch = new ArrayBuffer(this._scratchBytes);
+        const view = new Float64Array(scratch);   // can throw; no worker exists yet
+        const transport = spawn({
+          workerFn: workerFn,
+          index: i,
+          name: this._name,
+          scratchBytes: this._scratchBytes,
+        });
+        const w = {
+          transport: transport,
+          scratch: scratch,               // owned buffer when idle; null when in flight
+          view: view,
+          jobs: 0,                         // jobs this worker has completed (saturation proof)
+          off: null,
+          offError: null,
+        };
+        this._workers.push(w);             // before subscribing, so dispose() finds it
+        const self = this;
+        // Nobody else would hear of a throw in here (a send that failed, a reply that
+        // cannot be read).
+        w.off = transport.onRaw(function (buf) {
+          try { self._onResult(w, buf); } catch (e) { self._onWorkerError(e); }
+        });
+        // onError is part of the PoolWorker contract; guard so an older injected
+        // factory that omits it does not crash construction (it just cannot report
+        // worker deaths, which is the injector's responsibility).
+        if (typeof transport.onError === "function") {
+          w.offError = transport.onError(function (err) { self._onWorkerError(err); });
+        }
       }
-      this._workers.push(w);
+    } catch (e) {                          // leave no worker running
+      this.dispose();
+      throw e;
     }
   }
 
@@ -214,47 +224,74 @@ class Pool {
 
   // Dispatch every item across the pool, filling results BY INDEX. Resolves with
   // an array the length of `items`, in input order, regardless of the order
-  // workers finish. One batch at a time.
+  // workers finish. One batch at a time. The items are copied before the first send.
   map(items) {
-    if (this._disposed) {
-      return Promise.reject(new Error("lite-worker-pool: pool disposed"));
-    }
-    if (this._poison) {
-      return Promise.reject(new Error("lite-worker-pool: pool poisoned by a worker error (" + this._poison.message + "); dispose and recreate"));
-    }
+    if (this._disposed) return Promise.reject(this._closedError());
+    if (this._poison) return Promise.reject(this._closedError());
     if (this._busy) {
       return Promise.reject(new Error("lite-worker-pool: map() already in progress; await it first"));
     }
-    // Uniform surface: bad input rejects (like the disposed/busy paths) rather
-    // than throwing a raw synchronous TypeError/RangeError. A length that is not a
-    // non-negative safe integer (negative, fractional, NaN/Infinity) would blow up
-    // `new Array(n)`, so it fails closed here first. Cold: runs once per map().
-    const len = items == null ? undefined : items.length;
-    if (typeof len !== "number" || !Number.isInteger(len) || len < 0) {
-      return Promise.reject(new TypeError("lite-worker-pool: map(items) requires an array-like with a non-negative integer length"));
+    // Uniform surface: bad input rejects (like the disposed/busy paths), it never
+    // throws. That holds for a bad length and for whatever a getter, a valueOf or
+    // an allocation throws. Those can also call map() or dispose(): so busy is set
+    // first, and every way out before the batch is live clears it. A batch is live
+    // once _resolve is set. Cold: runs once per map().
+    this._busy = true;
+    let n = 0;
+    let own = null;
+    let results = null;
+    try {
+      n = items == null ? undefined : items.length;    // read once
+      if (this._disposed) return this._refuse(this._closedError());
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+        return this._refuse(new TypeError("lite-worker-pool: map(items) requires an array-like with a non-negative integer length"));
+      }
+      results = new Array(n);
+      own = new Float64Array(n);
+      for (let i = 0; i < n; i++) own[i] = items[i];
+    } catch (e) {
+      return this._refuse(e);
     }
-    const n = len;
-    const results = new Array(n);
-    if (n === 0) return Promise.resolve(results);
+    if (this._disposed || this._poison) {              // changed during the copy
+      return this._refuse(this._closedError());
+    }
+    if (n === 0) {
+      this._busy = false;
+      return Promise.resolve(results);
+    }
 
-    this._items = items;
+    this._items = own;
     this._results = results;
     this._total = n;
     this._next = 0;
     this._done = 0;
     this._active = 0;
-    this._busy = true;
 
     const self = this;
     return new Promise(function (resolve, reject) {
       self._resolve = resolve;
       self._reject = reject;
       // Seed: give each worker its first job. The pump keeps them fed thereafter.
+      // A send can reply, report an error or throw at once, so look each time
+      // whether this batch is still the live one.
       const workers = self._workers;
-      for (let i = 0; i < workers.length && self._next < n; i++) {
-        self._dispatch(workers[i]);
-      }
+      try {
+        for (let i = 0; self._resolve === resolve && i < workers.length && self._next < n; i++) {
+          self._dispatch(workers[i]);
+        }
+      } catch (err) { self._onWorkerError(err); }
     });
+  }
+
+  // Why this pool takes no more batches.
+  _closedError() {
+    if (this._disposed) return new Error("lite-worker-pool: pool disposed");
+    return new Error("lite-worker-pool: pool poisoned by a worker error (" + this._poison.message + "); dispose and recreate");
+  }
+
+  // map() gives up before the batch is live; nothing was sent.
+  _refuse(e) {
+    this._busy = false; return Promise.reject(e);
   }
 
   // --- hot path: per-item dispatch (allocation-free) -----------------------
@@ -298,7 +335,10 @@ class Pool {
     if (this._done === this._total) this._finish();
   }
 
+  // Under a synchronous transport the outer _onResult frames get here again after
+  // the batch has settled.
   _finish() {
+    if (this._resolve === null) return;
     const resolve = this._resolve;
     const results = this._results;
     this._busy = false;
@@ -309,17 +349,23 @@ class Pool {
     resolve(results);
   }
 
-  // A worker died or its transform threw. Fail closed: a thrown transform is
-  // deterministic, so reassigning the item is pointless -- reject the whole batch
+  // A worker died, its transform threw or a send to it threw. Fail closed: a thrown
+  // transform is deterministic, so reassigning the item is pointless -- reject the whole batch
   // with the underlying error and poison the pool (its scratch buffer went down
   // with the worker; reuse is unsafe until dispose). Clears batch state like
   // _finish so dispose() can run cleanly. Errors outside a live batch are recorded
   // as poison but have no batch to reject.
   _onWorkerError(err) {
     if (this._disposed) return;
-    const e = err instanceof Error ? err : new Error(String(err));
+    let e;
+    try {
+      e = err instanceof Error ? err : new Error(String(err));
+      void ("" + e.message);             // _closedError() needs it as text
+    } catch (noText) {
+      e = new Error("lite-worker-pool: worker error without a readable message");
+    }
     if (!this._poison) this._poison = e;
-    if (!this._busy) return;
+    if (this._resolve === null) return;
     const reject = this._reject;
     this._busy = false;
     this._items = null;
