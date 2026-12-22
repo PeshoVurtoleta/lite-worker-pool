@@ -29,12 +29,13 @@ Float64 slots, transfers the buffer to the worker; the worker applies the
 transform to the value slot and transfers the same buffer back; the main side
 files the result under `index` and immediately re-uses that buffer for the next
 queued item. The dispatch loop reuses a single transfer list, so per-item
-dispatch allocates nothing. `map()` itself allocates the results array + one
-Promise per batch (cold, once) -- that is the only per-batch cost.
+dispatch allocates nothing. `map()` itself allocates a private copy of the items (8
+bytes each), the results array and one Promise per batch (cold, once) -- that is the
+only per-batch cost.
 
 ## Core API
 
-- `VERSION: string` -- the package version constant (currently `"1.1.0"`), kept in
+- `VERSION: string` -- the package version constant (currently `"1.1.1"`), kept in
   three-place sync with package.json and CHANGELOG.md. Named export from WorkerPool.js.
 - `createWorkerPool(workerFn, opts?) -> Pool` (also the default export)
   - `workerFn(item) -> result` is `.toString()`-serialized into every worker. It
@@ -60,9 +61,12 @@ Promise per batch (cold, once) -- that is the only per-batch cost.
 - `Pool`:
   - `map(items) -> Promise<results[]>` -- dispatch every item; results are filled by
     index (input order preserved). One batch at a time: a second concurrent `map`
-    rejects. An empty array resolves to `[]`. Fails closed -- the returned promise
-    REJECTS if the pool is disposed, if `items` is null / not array-like, or if a
-    worker throws or dies mid-batch. A worker error also POISONS the pool (its
+    rejects. An empty array resolves to `[]`. The items are copied before the first
+    send, so changing the array afterwards does not change the batch. Fails closed --
+    the returned promise REJECTS if the pool is disposed, if `items` is null / not
+    array-like, if an item cannot be converted to a number (`1n`) or the length cannot
+    be allocated (the pool stays usable), or if a worker throws or dies mid-batch or a
+    send to it throws. A worker error also POISONS the pool (its
     scratch buffer went down with the worker, so reuse is unsafe): every later
     `map()` rejects until you `dispose()` and recreate. A thrown transform is
     deterministic, so the batch is rejected with that error rather than retried.
@@ -103,7 +107,8 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
 - DO inject `opts.spawn` to run the pool over node:worker_threads (or a mock) in tests.
 - DO await one `map` before starting the next; check `stats()` for progress.
 - DON'T reference outer variables inside `workerFn` -- serialization drops them.
-- DON'T reuse an `items` buffer during a `map` -- the pool reads from it as it dispatches.
+- DON'T keep `items` unchanged for the pool's sake -- `map()` copies it, so you can change or reuse it as soon as
+  `map()` has returned.
 - DON'T rely on a worker count of 0 -- it floors to 1 by design.
 
 ## Files
@@ -156,6 +161,7 @@ License: MIT (c) Zahary Shinikchiev
   idempotent; every pending job fails LWP_DISPOSED (post jobs through onSettle).
 - Measured (Node 26.8, 12 cores, 4 worker_threads): 1 job in flight per worker 207k jobs/s, 2 in flight 397k
   (empty transform); ~0.1 ms of work: 34k -> 39k. JS heap bytes per job on the main thread: Node's MessagePort alone
-  363 (Node 26) / 479 (Node 22), a whole set job 448 / 596, a map() item 465 / 600; reported, not gated.
+  363 (Node 26) / 479 (Node 22), a whole set job 448 / 596, a map() item 465 / 600 (about 470 / 615 when the
+  items are a Float64Array; plus 8 for the copy of the item, outside the JS heap); reported, not gated.
 - Composes with @zakkster/lite-pick: `pool.run((i, signal) => set.submit(i, job, { signal }), { tries })` --
   lite-pick selects, the set executes; neither imports the other. Design + prior art: research/worker-set.md.

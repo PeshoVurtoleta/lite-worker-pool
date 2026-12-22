@@ -47,7 +47,7 @@ const items = Uint32Array.from({ length: 100000 }, (_, i) => i);
 const results = await pool.map(items);   // saturates all cores; results in input order
 console.log(results.length, results[0]); // 100000, results[i] === transform(items[i])
 
-pool.dispose();                          // terminate every worker; map() throws after
+pool.dispose();                          // terminate every worker; map() rejects after
 ```
 
 One transform, one `map`, N cores, zero allocation on the per-item dispatch path. Worker count defaults to `navigator.hardwareConcurrency` (floored to 1, never 0). In Node -- or any host without a Blob-URL Worker -- inject `opts.spawn` to run the identical pool logic over a `node:worker_threads` bridge (this is how the torture suite proves it without a browser).
@@ -111,13 +111,13 @@ Full types ship in [`WorkerPool.d.ts`](./WorkerPool.d.ts). Every export is docum
 
 **One transform, bound once.** `createWorkerPool(workerFn)` serializes `workerFn` (via `.toString()`, inside `defineWorker`) into every worker at construction. Because the body crosses a thread boundary, it cannot close over anything -- it must be self-contained. There is no way to hand a different transform to `map`; a pool IS its transform. Need two transforms? Build two pools.
 
-**The saturating queue.** `map(items)` seeds each worker with its first item, then every time a worker returns a result the pool hands it the next unassigned index -- until the queue drains. A worker is never idle while work remains, and a slow item never blocks a fast worker from taking more. `stats().queued` is the count not yet assigned; `stats().active` is the count in flight; both return to 0 when the batch finishes.
+**The saturating queue.** `map(items)` first copies the items into a private `Float64Array`, so changing your array afterwards does not change the batch. Then it seeds each worker with its first item, then every time a worker returns a result the pool hands it the next unassigned index -- until the queue drains. A worker is never idle while work remains, and a slow item never blocks a fast worker from taking more. `stats().queued` is the count not yet assigned; `stats().active` is the count in flight; both return to 0 when the batch finishes.
 
 **The ownership ping-pong.** Each worker owns exactly ONE transferable scratch `ArrayBuffer`, allocated once at pool construction. To dispatch, the main side writes `[index, value]` into the scratch's two `Float64` slots and TRANSFERS the buffer to the worker (transfer moves memory, it does not copy). The worker applies the transform to the value slot and transfers the same buffer back. The main side reads the result, files it under `index`, and immediately reuses that buffer for the next queued item. The buffer count is conserved at exactly `size` -- a buffer always comes to rest back at its worker when the queue drains.
 
 **Why ordering is free.** The job index rides in slot 0 of the scratch and round-trips untouched, so when a result comes back the pool knows its output slot without holding any per-item bookkeeping. Results are written into a preallocated `Array(items.length)` by that index -- so out-of-order completion produces in-order output with zero extra allocation.
 
-**Why the hot path is allocation-free.** The dispatch loop reuses a single one-element transfer list across every `send`, and reuses each worker's scratch buffer for the life of the pool. The only per-hop cost is one transient `Float64Array` view header rebuilt over the returned buffer (a transfer mints a fresh `ArrayBuffer` identity each hop, so the view cannot be cached) -- transient, GC'd, never retained. `map()` itself allocates the results array plus one Promise per batch; that is cold, once per batch, not per item.
+**Why the hot path is allocation-free.** The dispatch loop reuses a single one-element transfer list across every `send`, and reuses each worker's scratch buffer for the life of the pool. The only per-hop cost is one transient `Float64Array` view header rebuilt over the returned buffer (a transfer mints a fresh `ArrayBuffer` identity each hop, so the view cannot be cached) -- transient, GC'd, never retained. `map()` itself allocates a private copy of the items (8 bytes each), the results array and one Promise per batch; that is cold, once per batch, not in the dispatch loop.
 
 </details>
 
@@ -263,12 +263,12 @@ createWorkerPool(workerFn, {
 
 ## Fail-closed behavior
 
-The pool never drops an item and never hangs on an error. `map()` returns a promise that REJECTS -- with a clear `lite-worker-pool:` message -- in every one of these cases:
+The pool never drops an item and never hangs on an error. `map()` returns a promise that REJECTS in every one of these cases. The pool's own errors start with `lite-worker-pool:`; an error from an item, an allocation, the transform or the transport keeps its own text:
 
 - **Disposed pool.** Calling `map()` after `dispose()` rejects immediately.
-- **Bad input.** `map(null)`, `map(undefined)`, or anything not array-like rejects (uniform with the disposed/busy paths) rather than throwing a raw synchronous `TypeError`.
+- **Bad input.** `map(null)`, `map(undefined)`, or anything not array-like rejects (uniform with the disposed/busy paths) rather than throwing a raw synchronous `TypeError`. So does an item whose conversion to a number throws (`1n`, a Symbol), and a length too large to allocate. Nothing was sent, and the pool stays usable.
 - **Concurrent batch.** A second `map()` while one is in flight rejects -- one batch at a time; await the first.
-- **Worker throw or death.** If the transform throws on an item, or a worker crashes mid-batch, the batch rejects with the underlying error. A thrown transform is deterministic, so the item is NOT reassigned (it would just throw again). The error also **poisons** the pool: its scratch buffer went down with the failed worker, so reuse is unsafe -- every later `map()` rejects until you `dispose()` and recreate.
+- **Worker throw or death.** If the transform throws on an item, a worker crashes mid-batch, or an injected transport's `send` throws, the batch rejects with the underlying error. A thrown transform is deterministic, so the item is NOT reassigned (it would just throw again). The error also **poisons** the pool: its scratch buffer went down with the failed worker, so reuse is unsafe -- every later `map()` rejects until you `dispose()` and recreate.
 
 Sizing is fail-closed too: a missing / NaN / negative / zero `size` floors to `hardwareConcurrency`, then to 1 -- an absent count is one worker, never a silent no-op pool. `null` is not zero.
 
@@ -305,13 +305,13 @@ For tests and Node, inject a `worker_threads`-backed `spawn` so the same pool lo
 <details>
 <summary>What the hot path allocates (nothing), and how it stays that way.</summary>
 
-One `createWorkerPool` allocates everything it will ever need at construction: N scratch `ArrayBuffer`s (one per worker), N workers, one reused single-element transfer list, and the per-batch state slots. Every dispatch afterward moves a buffer, does arithmetic on two `Float64` slots, and files a result by index.
+One `createWorkerPool` allocates everything the dispatch loop will ever need at construction: N scratch `ArrayBuffer`s (one per worker), N workers, one reused single-element transfer list, and the per-batch state slots. Every dispatch afterward moves a buffer, does arithmetic on two `Float64` slots, and files a result by index.
 
 | Operation                        | Steady-state allocations |
 | -------------------------------- | ------------------------ |
 | per-item dispatch (`_dispatch`)  | **0**                    |
 | per-item result filing           | 1 transient `Float64` view header per hop (GC'd, never retained) |
-| `map()` per batch                | results array + 1 Promise (cold, once per batch) |
+| `map()` per batch                | copy of the items + results array + 1 Promise (cold, once per batch) |
 | `stats()`                        | 1 small snapshot object per call (cold) |
 | `createWorkerPool`               | once, at construction (all scratch + workers, then reused) |
 
@@ -336,7 +336,10 @@ about 625 B per job in the E12 prototype on Node 26, the caller's `.then()` incl
 
 *How it was measured (reported, not gated): 2026-12-22, Apple M4 Pro, 12 cores, shared host (load 3.5 to 5.6);
 4 `worker_threads` workers, 60,000 jobs after 20,000 warm-up jobs; heap used after minus before with a 256 MB
-semi-space, so no GC ran in between; 3 runs per row, equal within 2 B. Memory outside the JS heap is not counted.
+semi-space, so no GC ran in between; 3 runs per row, equal within 2 B. Memory outside the JS heap is not counted:
+for `map()` that is 8 B per item, the private copy. The `map()` row holds for 1.1.0 and 1.1.1;
+its items were a plain array of integers. With a `Float64Array` as the items, 1.1.1 reads about 470 B and 615 B on
+the main thread (same script, load 2.6 to 2.8), and 1.1.0 the same as for the plain array.
 Release 1.1.0 said ~1.06 KB (Node 26) and ~1.44 KB (Node 22) for the main thread; those figures were too
 high for one thread ([`research/worker-set.md`](./research/worker-set.md), E10).*
 
@@ -370,10 +373,10 @@ Wall-clock scales with core count for CPU-bound transforms: the queue keeps ever
 
 ## Testing
 
-**45 deterministic `node:test` cases (32 for `map`, 13 for `createWorkerSet`), all pass**, plus torture gates that proves conservation, ordering, saturation, fail-closed errors, and zero retention over a real thread bridge.
+**77 deterministic `node:test` cases (61 for `map`, 13 for `createWorkerSet`, 3 for a test helper), all pass**, plus torture gates that prove conservation, ordering, saturation, fail-closed errors, and zero retention over a real thread bridge.
 
 ```bash
-npm test          # 45 node:test cases (contract + boundary + fail-closed surface)
+npm test          # 77 node:test cases (contract + boundary + fail-closed surface)
 npm run torture   # @zakkster/lite-leak + lite-gc-profiler: real-thread conservation; 0 B/op retained over the loopback
 npm run torture:set  # createWorkerSet over real threads: conservation, isolation, FIFO, respawn; 0 B/op retained over the loopback
 npm run gate      # the fast per-item retention gate

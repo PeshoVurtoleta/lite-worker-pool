@@ -5,12 +5,14 @@ All notable changes to `@zakkster/lite-worker-pool` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-22
+
+`map()` now rejects in every case found where 1.1.0 hung, stayed busy or threw. No new option and no new export.
 
 ### Changed
 
-- `map()` copies the items when it is called, so changing the array afterwards no longer changes the batch. This
-  costs 8 bytes per item per batch.
+- `map()` copies the items when it is called, so changing the array afterwards no longer changes the batch (the
+  1.1.0 llms.txt said not to reuse the array during a `map()`). This costs 8 bytes per item per batch.
 
 ### Fixed
 
@@ -38,7 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The bytes a job costs on the main thread were published too high. Re-measured with each thread read by itself:
   363 B for the bare message on Node 26.8.2 and 479 B on Node 22.23.4 (1.1.0 said ~1.06 and ~1.44 KB); a whole
-  `createWorkerSet` job costs 448 and 596 B, a `map()` item 465 and 600 B. README has the table and the method.
+  `createWorkerSet` job costs 448 and 596 B. A `map()` item costs 465 and 600 B, as in 1.1.0 (about 470 and 615 B
+  when the items are a `Float64Array`), plus 8 B outside the JS heap for the copy. README has the table and the method.
 - README and llms.txt say what the `0.00 B/op` gates see: memory that is kept, not garbage that is collected again.
   `post()` is therefore no longer called "zero-allocation": it creates no Promise and no closure and keeps nothing.
 

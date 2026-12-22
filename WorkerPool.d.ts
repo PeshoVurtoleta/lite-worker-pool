@@ -3,7 +3,7 @@
  * @copyright Zahary Shinikchiev
  */
 
-/** Package version (1.1.0). Kept in three-place sync with package.json and CHANGELOG.md. */
+/** Package version (1.1.1). Kept in three-place sync with package.json and CHANGELOG.md. */
 export declare const VERSION: string;
 
 /**
@@ -89,14 +89,20 @@ export declare class Pool {
    * order workers finish. A job queue keeps every worker fed until the work
    * drains. One batch at a time: a second concurrent call rejects.
    *
-   * Fails closed rather than hanging or losing an item: rejects for
-   * null/undefined/non-array-like input, for a disposed or poisoned pool, and --
-   * if a worker's transform throws or a worker dies mid-batch -- with the
-   * underlying error (a thrown transform is deterministic, so the item is not
-   * reassigned; the batch is rejected and the pool is poisoned until dispose).
+   * The items are copied before the first one is sent: changing the array
+   * afterwards does not change the batch.
    *
-   * `map()` allocates the results array + one Promise per batch (cold); the loop
-   * that feeds items to workers allocates nothing.
+   * Fails closed rather than hanging or losing an item: rejects for
+   * null/undefined/non-array-like input, for an item that cannot be converted to
+   * a number (`1n`) or a length too large to allocate (the pool stays usable),
+   * for a disposed or poisoned pool, and -- if a worker's transform throws, a
+   * worker dies mid-batch or a send to it throws -- with the underlying error (a
+   * thrown transform is deterministic, so the item is not reassigned; the batch
+   * is rejected and the pool is poisoned until dispose).
+   *
+   * `map()` allocates a private copy of the items, the results array and one
+   * Promise per batch (cold); the loop that feeds items to workers allocates
+   * nothing.
    */
   map(items: ArrayLike<number>): Promise<number[]>;
 

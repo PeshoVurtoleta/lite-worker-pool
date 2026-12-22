@@ -1,7 +1,7 @@
 # lite-worker-pool roadmap
 
-Baseline: `main` is 1.1.0 (`f53c98c`), with `createWorkerSet` service mode.
-Tree clean on 2026-10-18. Depends on `@zakkster/lite-worker` ^1.4.0.
+Baseline: `main` is 1.1.1, with `createWorkerSet` service mode (from 1.1.0, `f53c98c`).
+Depends on `@zakkster/lite-worker` ^1.4.0.
 
 Positioning: zero-GC data-parallel fan-out over lite-worker. `map()` runs a
 batch through a saturating job queue. `createWorkerSet` does targeted
@@ -49,8 +49,7 @@ single-producer `mailbox()` shipped in lite-worker 1.5.0.
 ### Problem (already disclosed by this package)
 
 - Results come back as transferred ArrayBuffers: a per-worker scratch buffer
-  ping-pongs (`WorkerPool.js:177`, `:535`, through `handle.send` at `:98`,
-  `:480`).
+  ping-pongs, through `handle.send` of the default transport.
 - This package's own dispatch code is gated < 8 B/op over the loopback. The
   real-thread cost is mostly Node's MessagePort: on the main thread 363 B/job
   on Node 26 and 479 B/job on Node 22 for the bare message, 448 B and 596 B for
