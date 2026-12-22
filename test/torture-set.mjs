@@ -78,7 +78,7 @@ async function stream(o) {
     const code = new Array(TOTAL).fill(null);
     const last = new Int32Array(W).fill(-1);
     let fifoBreaks = 0, issued = 0, settled = 0, killed = false, respawning = false, servedAfter = 0;
-    let respawnedFrom = -1;
+    let respawnedFrom = -1, early = 0;
     let resolveAll;
     const all = new Promise((r) => { resolveAll = r; });
 
@@ -97,6 +97,7 @@ async function stream(o) {
       if (id < last[i]) fifoBreaks++;
       last[i] = id;
       settled++;
+      if (code[id] !== null && !killed) early++;    // nobody was killed yet: never excused
       if (respawnedFrom >= 0 && i === KILL && id >= respawnedFrom && code[id] === null) servedAfter++;
       if (!killed && settled >= KILL_AT) { killed = true; set.kill(KILL); }
       if (killed && !respawning && settled >= RESPAWN_AT) {
@@ -117,7 +118,7 @@ async function stream(o) {
       if (worker[id] === KILL && code[id] === "LWP_WORKER_DOWN") { killedFails++; continue; }
       unexpected++;
     }
-    return { lost, dupes, wrong, unexpected, killedFails, fifoBreaks, servedAfter, TOTAL };
+    return { lost, dupes, wrong, unexpected, early, killedFails, fifoBreaks, servedAfter, TOTAL };
   } finally {
     set.dispose();
   }
@@ -128,6 +129,7 @@ function checkStream(r) {
   if (r.dupes) return r.dupes + " jobs settled twice";
   if (r.wrong) return r.wrong + " wrong results";
   if (r.unexpected) return r.unexpected + " failures outside the killed worker";
+  if (r.early) return r.early + " failures before the kill";
   if (r.fifoBreaks) return r.fifoBreaks + " per-worker FIFO breaks";
   if (r.killedFails === 0) return "the kill failed no job (the kill did not land mid-stream)";
   if (r.servedAfter === 0) return "the respawned worker served nothing";
