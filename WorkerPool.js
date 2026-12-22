@@ -392,10 +392,10 @@ export function createWorkerPool(workerFn, opts) {
 // exclude each other -- the Akka BalancingPool / ConsistentHashingPool split).
 //
 // Allocation: every table is preallocated at construction (job ids index flat typed
-// arrays; per-worker rings are slices of shared arrays). post() + onSettle allocate
-// nothing in this code per job; submit() allocates its Promise (like any async API).
-// Node's own MessagePort allocates ~1.1-1.4 KB per job on the main thread (measured,
-// research/worker-set.md section 2) -- that is the transport's, disclosed, not ours.
+// arrays; per-worker rings are slices of shared arrays). post() + onSettle keep nothing
+// per job; over a real transport each reply needs one new view. submit() adds a Promise.
+// Node's own MessagePort allocates 363 B (Node 26) to 479 B (Node 22) per job on the main
+// thread (research/worker-set.md section 2) -- the transport's, disclosed, not ours.
 
 /** Worker states. A worker is only eligible for work while READY. */
 export const WORKER_STATE = Object.freeze({ STARTING: 0, READY: 1, DOWN: 2 });
@@ -939,7 +939,7 @@ class WorkerSet {
   }
 
   /**
-   * Zero-allocation dispatch: run `value` on worker `i`, completion via the
+   * Dispatch with no Promise and no closure, nothing kept per job: run `value` on worker `i`, completion via the
    * `onSettle(i, tag, ok, value, code)` option. Returns false (nothing queued) when
    * the set is disposed, worker i is not READY, or its queue is full.
    */

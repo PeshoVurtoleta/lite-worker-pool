@@ -5,6 +5,20 @@ All notable changes to `@zakkster/lite-worker-pool` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed (docs and comments; no code change)
+
+- The bytes a job costs on the main thread were published too high. Re-measured with each thread read by itself:
+  363 B for the bare message on Node 26.8.2 and 479 B on Node 22.23.4 (1.1.0 said ~1.06 and ~1.44 KB); a whole
+  `createWorkerSet` job costs 448 and 596 B, a `map()` item 465 and 600 B. README has the table and the method.
+- README and llms.txt say what the `0.00 B/op` gates see: memory that is kept, not garbage that is collected again.
+  `post()` is therefore no longer called "zero-allocation": it creates no Promise and no closure and keeps nothing.
+
+### Research
+
+- `createWorkerSet` over shared-memory lanes was tried as a prototype and parked (research/worker-set.md, E12).
+
 ## [1.1.0] - 2026-10-05
 
 A service mode for the @zakkster/lite-pick capstone (research/worker-set.md, decisions E1-E11). `map()` is unchanged.

@@ -183,7 +183,7 @@ What it guarantees:
 | Method | |
 |---|---|
 | `submit(i, value, { signal }?) -> Promise<number>` | run on worker `i` |
-| `post(i, value, tag) -> boolean` | zero-alloc dispatch; completion via `onSettle` |
+| `post(i, value, tag) -> boolean` | no Promise, no closure, nothing kept per job; completion via `onSettle` |
 | `state(i)`, `isReady(i)`, `load(i)`, `busySince(i)` | `WORKER_STATE.STARTING / READY / DOWN`; 0-alloc reads |
 | `ready()`, `kill(i)`, `respawn(i)`, `control(i, Float64Array)` | lifecycle |
 | `stats()`, `dispose()` | cold snapshot; teardown (every pending job fails `LWP_DISPOSED`) |

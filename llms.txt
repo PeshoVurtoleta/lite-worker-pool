@@ -138,9 +138,9 @@ License: MIT (c) Zahary Shinikchiev
   LWP_ABORTED, LWP_DISPOSED. Abort: a QUEUED job is removed and rejects with the signal's reason (never runs);
   an EXECUTING job rejects at once with LWP_ABORTED (cause = reason), its late result is discarded, its slot
   frees on the worker's reply.
-- `post(i, value, tag) -> boolean` -- zero-allocation dispatch (0.00 B/op in this package's code, measured);
-  completion via onSettle. false = not accepted (disposed, not READY, queue full). Throws LWP_INDEX /
-  LWP_ARGUMENT (tag must be a number).
+- `post(i, value, tag) -> boolean` -- no Promise, no closure; 0.00 B/op RETAINED over the loopback (the gate does
+  not see collected garbage; over real threads each reply needs one new view). Completion via onSettle. false =
+  not accepted (disposed, not READY, queue full). Throws LWP_INDEX / LWP_ARGUMENT (tag must be a number).
 - Per-worker FIFO: jobs to one worker settle in submission order. A reply out of order takes the worker DOWN
   (fail closed; a result is never misfiled).
 - Isolation: a transform throw fails ONE job, the worker stays READY; a worker death (error / unexpected exit)
@@ -155,7 +155,7 @@ License: MIT (c) Zahary Shinikchiev
   snapshot `{ size, slots, queue, workers: [{ state, executing, queued, done, failed }] }`. `dispose()` --
   idempotent; every pending job fails LWP_DISPOSED (post jobs through onSettle).
 - Measured (Node 26.8, 12 cores, 4 worker_threads): 1 job in flight per worker 207k jobs/s, 2 in flight 397k
-  (empty transform); ~0.1 ms of work: 34k -> 39k. Node's MessagePort itself allocates ~1.06 KB/job (Node 26) /
-  ~1.44 KB/job (Node 22) on the main thread -- the transport's, for map() too; disclosed, not gated.
+  (empty transform); ~0.1 ms of work: 34k -> 39k. JS heap bytes per job on the main thread: Node's MessagePort alone
+  363 (Node 26) / 479 (Node 22), a whole set job 448 / 596, a map() item 465 / 600; reported, not gated.
 - Composes with @zakkster/lite-pick: `pool.run((i, signal) => set.submit(i, job, { signal }), { tries })` --
   lite-pick selects, the set executes; neither imports the other. Design + prior art: research/worker-set.md.

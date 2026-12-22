@@ -200,8 +200,9 @@ export declare class WorkerSet {
    */
   submit(i: number, value: number, opts?: { signal?: AbortSignal } | null): Promise<number>;
   /**
-   * Zero-allocation dispatch; completion arrives through `onSettle`. Returns false (nothing
-   * queued) when disposed, when worker `i` is not READY, or when its queue is full.
+   * Dispatch with no Promise and no closure; nothing is kept per job. Completion arrives
+   * through `onSettle`. Returns false (nothing queued) when disposed, when worker `i` is
+   * not READY, or when its queue is full.
    * Throws LWP_INDEX / LWP_ARGUMENT.
    */
   post(i: number, value: number, tag: number): boolean;
