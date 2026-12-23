@@ -23,12 +23,28 @@ export interface PoolWorker {
    * Subscribe to worker failures: an uncaught transform throw or a worker
    * crash/death. Returns an unsubscribe fn. On the first error during a batch the
    * pool fails closed -- it rejects `map()` with the error rather than hanging.
+   * One exception: a shared-memory batch whose items were all done when the error
+   * arrived resolves. The pool is poisoned in both cases.
    * Required for fail-closed behavior; an injected factory that omits it cannot
    * surface a worker death and risks a hung `map()`.
    */
   onError(handler: (error: Error) => void): () => void;
   /** Stop the worker. Called once per worker by {@link Pool.dispose}. */
   terminate(): void;
+  /**
+   * Declares that this worker runs {@link SpawnSpec.body} as its own body, with a `ctx`
+   * that has `onRaw`, `on`, `send` and `post`. Needed, with `post` and `onPost`, for the
+   * shared-memory transport. A typed channel alone is not enough: a worker with a body of
+   * its own would never answer. Without it the pool uses messages (`"shared"` throws).
+   */
+  runsBody?: true;
+  /**
+   * Send a typed message to the worker's `ctx.on(type)` handler. The data is cloned, and
+   * a SharedArrayBuffer in it must stay shared (as postMessage does).
+   */
+  post?(type: string, data: unknown): void;
+  /** Subscribe to the worker's typed messages (`ctx.post`). Returns an unsubscribe fn. */
+  onPost?(handler: (type: string, data: unknown) => void): () => void;
 }
 
 /** Describes one worker the {@link WorkerPoolOptions.spawn} factory must build. */
@@ -41,6 +57,11 @@ export interface SpawnSpec {
   name: string;
   /** Scratch buffer byte length each worker ping-pongs. */
   scratchBytes: number;
+  /**
+   * The worker body as source text, to be run as `new Function("ctx", body)(ctx)`. One text
+   * for both transports. A factory that runs it declares {@link PoolWorker.runsBody}.
+   */
+  body: string;
 }
 
 /** Options for {@link createWorkerPool}. */
@@ -62,6 +83,18 @@ export interface WorkerPoolOptions {
    * without a browser).
    */
   spawn?: (spec: SpawnSpec) => PoolWorker;
+  /**
+   * How a batch reaches the workers. Any other value, `null` too, throws.
+   * - `"auto"` (default): shared memory when the host has SharedArrayBuffer and Atomics, the
+   *   page is not reported as non-isolated and every worker can run it (the default factory
+   *   can); else messages. A batch whose shared arrays cannot be allocated runs over messages.
+   * - `"shared"`: shared memory or an error. The constructor throws and names the missing
+   *   condition; a batch whose shared arrays cannot be allocated rejects, and the pool stays
+   *   usable.
+   * - `"transfer"`: always messages; each worker's one scratch buffer is transferred there and
+   *   back per item.
+   */
+  transport?: "auto" | "shared" | "transfer";
 }
 
 /** Snapshot of pool progress. Cold -- allocates a small object per call. */
@@ -70,9 +103,9 @@ export interface PoolStats {
   size: number;
   /** Items not yet assigned to a worker (0 when idle). */
   queued: number;
-  /** Jobs currently in flight. */
+  /** Items being computed. After a throw in a shared batch, an upper bound until the batch rejects. */
   active: number;
-  /** Replies filed in the current/last batch. */
+  /** Items finished in the current/last batch. */
   done: number;
 }
 
@@ -84,10 +117,16 @@ export declare class Pool {
   readonly size: number;
 
   /**
+   * What the pool was built with, decided once. A single batch of a `"shared"` pool can still
+   * run over messages (see {@link WorkerPoolOptions.transport}, `"auto"`).
+   */
+  readonly transport: "shared" | "transfer";
+
+  /**
    * Dispatch every item across the pool and resolve with an array the length of
    * `items`, filled BY INDEX so output order === input order regardless of the
-   * order workers finish. A job queue keeps every worker fed until the work
-   * drains. One batch at a time: a second concurrent call rejects.
+   * order workers finish. Each worker takes the next item when it has finished one,
+   * until the work drains. One batch at a time: a second concurrent call rejects.
    *
    * The items are copied before the first one is sent: changing the array
    * afterwards does not change the batch.
@@ -96,13 +135,21 @@ export declare class Pool {
    * null/undefined/non-array-like input, for an item that cannot be converted to
    * a number (`1n`) or a length too large to allocate (the pool stays usable),
    * for a disposed or poisoned pool, and -- if a worker's transform throws, a
-   * worker dies mid-batch or a send to it throws -- with the underlying error (a
+   * worker dies mid-batch or a send or post to it throws -- with the underlying error (a
    * thrown transform is deterministic, so the item is not reassigned; the batch
-   * is rejected and the pool is poisoned until dispose).
+   * is rejected and the pool is poisoned until dispose). Over shared memory a worker
+   * error that arrives after the last item is done does not reject the batch: it
+   * resolves, and the next map() rejects.
    *
    * `map()` allocates a private copy of the items, the results array and one
    * Promise per batch (cold); the loop that feeds items to workers allocates
-   * nothing.
+   * nothing. Over shared memory the copy goes into arrays the pool keeps between
+   * batches: 16 bytes per item of capacity, grown when a batch needs more,
+   * released by {@link Pool.dispose}.
+   *
+   * Over shared memory a worker does not return to its event loop inside a batch:
+   * a timer or promise callback the transform started waits until that worker runs
+   * out of items.
    */
   map(items: ArrayLike<number>): Promise<number[]>;
 

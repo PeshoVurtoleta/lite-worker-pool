@@ -13,10 +13,17 @@
  * itself allocates a private copy of the items, the results array and one Promise
  * per batch (cold); the loop that feeds items to workers does not.
  *
+ * In a shared batch there is no message per item: the workers take item numbers from
+ * a counter in shared memory. The items are copied into shared arrays that the pool
+ * keeps between batches and that only grow; the results array and the Promise are
+ * still made per batch, and one small start message goes to each of min(size, n) workers.
+ *
  * The pool logic is transport-agnostic: `opts.spawn` injects a worker factory
  * returning `{ send, onRaw, onError, terminate }` (the raw surface of a lite-worker
  * WorkerHandle), which is what lets it be proven over a real node:worker_threads
  * bridge with no browser. This mirrors lite-worker's frameChannel(transport,...).
+ * A factory that runs `spec.body` as its worker may also declare `runsBody: true`
+ * and add `post` and `onPost`, the typed channel of the shared-memory mode.
  *
  * @license MIT
  * @copyright Zahary Shinikchiev
@@ -33,6 +40,21 @@ export const VERSION = "1.1.1";
 // the dispatch protocol only touches these two slots.
 const SLOT_BYTES = 16;
 
+// Shared counters: two Int32 words, 128 bytes apart so that they share no cache line.
+// NEXT is the next ticket, DONE counts the items done. The worker text has the same
+// two numbers written out.
+//
+// The vocabulary and the reference design are Dmitry Vyukov's (bounded MPMC queue):
+// https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue
+// His queue is NOT used here: the counter is a plain atomic ticket counter.
+// Accepted limit: a worker late by 2^32 tickets takes this batch for its own.
+const COUNTER_BYTES = 256;
+const NEXT = 0;
+const DONE = 32;
+
+// The first shared arrays have room for at least this many items, if there is memory.
+const MIN_CAPACITY = 64;
+
 // Resolve the worker count. Fail closed: a missing/NaN/negative/zero request
 // floors to >=1, never 0. Prefers an explicit size, then the host's logical core
 // count (navigator.hardwareConcurrency exists on modern Node and in browsers),
@@ -46,14 +68,41 @@ function resolveSize(opts) {
   return 1;
 }
 
-// Build the worker module the default factory serializes. `workerFn` is the
-// per-item transform (item) -> result; it is inlined by source so the serialized
-// body closes over nothing (it cannot -- it crosses a thread boundary). The body
+// The shared-memory half of the worker body: one "lwp:go" message starts a batch,
+// then the workers take item numbers from a shared counter. h[0] is the next ticket,
+// h[32] counts the items done (its own cache line). Both run on across batches, so a
+// ticket is taken by compare-exchange and only while it belongs to this batch: a worker
+// that comes late takes nothing. After a throw the thrower itself moves h[0] to the end,
+// so the others finish the item they hold and take no more items. The text of the error
+// is made in its own try: a value without one must still be reported.
+const GO_BODY =
+  "ctx.on('lwp:go', function (d) {\n" +
+  "  var h = d.h, base = d.base, n = d.n, end = (base + n) | 0, t, i, m;\n" +
+  "  var a = d.a, r = d.r;\n" +
+  "  for (;;) {\n" +
+  "    t = Atomics.load(h, 0);\n" +
+  "    i = (t - base) >>> 0;\n" +
+  "    if (i >= n) return;\n" +
+  "    if (Atomics.compareExchange(h, 0, t, (t + 1) | 0) !== t) continue;\n" +
+  "    try { r[i] = __fn(a[i]); }\n" +
+  "    catch (e) {\n" +
+  "      Atomics.store(h, 0, end);\n" +
+  "      try { m = String((e && e.message) || e); } catch (x) { m = 'the thrown value has no text'; }\n" +
+  "      ctx.post('lwp:err', { message: m, index: i });\n" +
+  "      return;\n" +
+  "    }\n" +
+  "    if (((Atomics.add(h, 32, 1) + 1) | 0) === end) ctx.post('lwp:end', end);\n" +
+  "  }\n" +
+  "});\n";
+
+// Build the text every worker runs, given to each spawn factory as `spec.body`. It is
+// one text for both modes and needs a `ctx` with onRaw, on, send and post. `workerFn`
+// is the per-item transform (item) -> result; it is inlined by source so the
+// body closes over nothing (it cannot -- it crosses a thread boundary). The raw handler
 // applies the transform to slot [1] and transfers the scratch straight back,
 // leaving slot [0] (the job index) untouched so ordering is preserved on the
-// main side. Constructed via Function so a string body can be handed to
-// defineWorker's .toString() serializer with zero drift.
-function buildWorkerModule(workerFn) {
+// main side.
+function buildWorkerBody(workerFn) {
   const src = workerFn.toString();
   // Fail closed: a throwing transform must never swallow the item. The throw is
   // caught and reported on the reserved "lwp:err" typed channel (which cannot
@@ -71,20 +120,24 @@ function buildWorkerModule(workerFn) {
     "  }\n" +
     "  ctx.send(buf);\n" +
     "});\n";
-  // eslint-disable-next-line no-new-func
-  return new Function("ctx", body);
+  return body + GO_BODY;
 }
 
 // Default worker factory: a real lite-worker over a Blob URL. Used in a browser
 // or any host with Worker/Blob/URL. Torture and tests inject `opts.spawn` to run
-// the identical pool logic over a real node:worker_threads bridge instead. The
-// returned transport adds onError to the raw surface: a caught transform throw
-// arrives on the "lwp:err" typed channel, a worker load/crash on the handle's
-// onError; both are funneled to the pool so a failure fails the batch closed
-// rather than hanging it.
+// the identical pool logic over a real node:worker_threads bridge instead. The body
+// is constructed via Function, so defineWorker's .toString() serializer gets the same
+// text an injected factory gets. The returned transport adds onError to the raw
+// surface: a caught transform throw arrives on the "lwp:err" typed channel, a throw
+// that lite-worker itself caught in a typed handler on "error" (a plain { message }),
+// a worker load/crash on the handle's onError and on "error"; all are funneled to the
+// pool so a failure fails the batch closed rather than hanging it. The pool takes an
+// error twice without harm.
 function defaultSpawn(spec) {
-  const mod = buildWorkerModule(spec.workerFn);
+  // eslint-disable-next-line no-new-func
+  const mod = new Function("ctx", spec.body);
   const errHandlers = new Set();
+  const postHandlers = new Set();
   const emit = function (err) { errHandlers.forEach(function (fn) { fn(err); }); };
   const handle = defineWorker(mod, {
     name: spec.name + "#" + spec.index,
@@ -93,18 +146,32 @@ function defaultSpawn(spec) {
   handle.on("lwp:err", function (d) {
     emit(new Error((d && d.message) || "lite-worker-pool: worker transform threw"));
   });
+  handle.on("error", function (d) {
+    emit(d instanceof Error ? d : new Error((d && d.message) || "lite-worker-pool: worker error"));
+  });
+  handle.on("lwp:end", function (d) {
+    postHandlers.forEach(function (fn) { fn("lwp:end", d); });
+  });
   handle.spawn();
   return {
+    runsBody: true,
     send: function (buf, transfer) { handle.send(buf, transfer); },
     onRaw: function (fn) { return handle.onRaw(fn); },
     onError: function (fn) { errHandlers.add(fn); return function () { errHandlers.delete(fn); }; },
+    post: function (type, data) { handle.post(type, data); },
+    onPost: function (fn) { postHandlers.add(fn); return function () { postHandlers.delete(fn); }; },
     terminate: function () { handle.terminate(); },
   };
 }
 
 // Known option keys. An unknown key is a misconfiguration, not a silent default:
 // fail closed with a did-you-mean hint (Source law).
-const KNOWN_OPTS = ["size", "scratchBytes", "name", "spawn"];
+const KNOWN_OPTS = ["size", "scratchBytes", "name", "spawn", "transport"];
+
+// transport: "shared" is a demand, so the error names what is missing.
+function noShare(why) {
+  return new Error("lite-worker-pool: transport 'shared' is not possible: " + why);
+}
 
 function nearestOpt(key, known) {
   const list = known || KNOWN_OPTS;
@@ -159,12 +226,47 @@ class Pool {
     this._scratchBytes = bytes > SLOT_BYTES ? bytes : SLOT_BYTES;
     this._name = typeof o.name === "string" && o.name ? o.name : "lite-worker-pool";
     const spawn = typeof o.spawn === "function" ? o.spawn : defaultSpawn;
+    let want = o.transport;
+    if (want === undefined) want = "auto";
+    if (want !== "auto" && want !== "shared" && want !== "transfer") {
+      throw new TypeError("lite-worker-pool: transport must be 'auto', 'shared' or 'transfer'");
+    }
+
+    // The counters of the shared mode, taken before the first spawn: a "shared" pool that
+    // cannot have them starts no worker. Isolation is asked first, because a page without
+    // it has no SharedArrayBuffer either, and isolation is what its author can change.
+    this._strict = want === "shared";
+    this._transport = "transfer";          // until every worker is known to do more
+    this._h = null;                        // the two counters; null in a "transfer" pool
+    let why = "";                          // the first condition that is missing
+    if (want !== "transfer") {
+      if (typeof crossOriginIsolated === "boolean" && !crossOriginIsolated) {
+        why = "the page is not cross-origin isolated";
+      } else if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") {
+        why = "this host has no SharedArrayBuffer or no Atomics";
+      } else {
+        try { this._h = new Int32Array(new SharedArrayBuffer(COUNTER_BYTES)); }
+        catch (e) { why = "the shared counters could not be allocated"; }
+      }
+    }
+    if (this._strict && this._h === null) throw noShare(why);
+    const body = buildWorkerBody(workerFn);
 
     this._disposed = false;
     this._poison = null;   // set to the Error that killed a batch; poisons future map()s
 
-    // Per-batch state. Reset by _reset(); cold, one allocation per map() call.
-    this._items = null;
+    // The shared memory. Kept between batches; the counters are never reset, and each
+    // batch owns the tickets from _base up to _end. All of them are int32 and wrap.
+    this._a = null;      // items
+    this._r = null;      // results, in the same buffer
+    this._cap = 0;       // items that fit
+    this._base = 0;
+    this._end = 0;
+
+    // Per-batch state. Set by map() once nothing can refuse the batch any more. While a
+    // shared batch is live its numbers are in the counters; _freeze() writes them here.
+    this._shared = false;  // the mode of the batch, not of the pool
+    this._items = null;    // message batch only
     this._results = null;
     this._total = 0;
     this._next = 0;      // next unassigned item index
@@ -191,14 +293,16 @@ class Pool {
           index: i,
           name: this._name,
           scratchBytes: this._scratchBytes,
+          body: body,
         });
         const w = {
           transport: transport,
           scratch: scratch,               // owned buffer when idle; null when in flight
           view: view,
-          jobs: 0,                         // jobs this worker has completed (saturation proof)
+          jobs: 0,                         // jobs completed over messages (saturation proof)
           off: null,
           offError: null,
+          offPost: null,
         };
         this._workers.push(w);             // before subscribing, so dispose() finds it
         const self = this;
@@ -213,7 +317,21 @@ class Pool {
         if (typeof transport.onError === "function") {
           w.offError = transport.onError(function (err) { self._onWorkerError(err); });
         }
+        // In a "transfer" pool too, and without post(): a transport may report a
+        // transform's throw here only.
+        const channel = transport.runsBody === true && typeof transport.onPost === "function";
+        if (channel) w.offPost = transport.onPost(function (type, d) {
+          try { self._onPost(type, d); } catch (e) { self._onWorkerError(e); }
+        });
+        if (why === "" && !(channel && typeof transport.post === "function")) {
+          why = "the transport of worker " + i + " has no " +
+            (channel ? "post()" : transport.runsBody !== true ? "runsBody: true" : "onPost()");
+        }
       }
+      // Decided once, for the life of the pool.
+      if (this._h !== null && why === "") this._transport = "shared";
+      else if (this._strict) throw noShare(why);
+      else this._h = null;
     } catch (e) {                          // leave no worker running
       this.dispose();
       throw e;
@@ -222,9 +340,14 @@ class Pool {
 
   get size() { return this._size; }
 
+  // What the pool was built with: "shared" | "transfer".
+  get transport() { return this._transport; }
+
   // Dispatch every item across the pool, filling results BY INDEX. Resolves with
   // an array the length of `items`, in input order, regardless of the order
-  // workers finish. One batch at a time. The items are copied before the first send.
+  // workers finish. One batch at a time. The items are copied before the first send or
+  // post. A pool with shared memory runs a batch over it; if there is no memory for that
+  // batch, "auto" runs it over messages and "shared" rejects it.
   map(items) {
     if (this._disposed) return Promise.reject(this._closedError());
     if (this._poison) return Promise.reject(this._closedError());
@@ -240,6 +363,7 @@ class Pool {
     let n = 0;
     let own = null;
     let results = null;
+    let shared = false;
     try {
       n = items == null ? undefined : items.length;    // read once
       if (this._disposed) return this._refuse(this._closedError());
@@ -247,7 +371,13 @@ class Pool {
         return this._refuse(new TypeError("lite-worker-pool: map(items) requires an array-like with a non-negative integer length"));
       }
       results = new Array(n);
-      own = new Float64Array(n);
+      if (n > 0) {
+        shared = this._transport === "shared" && this._grow(n);
+        if (!shared && this._strict) {
+          return this._refuse(new Error("lite-worker-pool: transport 'shared': no shared memory for a batch of " + n + " items"));
+        }
+      }
+      own = shared ? this._a : new Float64Array(n);
       for (let i = 0; i < n; i++) own[i] = items[i];
     } catch (e) {
       return this._refuse(e);
@@ -260,24 +390,37 @@ class Pool {
       return Promise.resolve(results);
     }
 
-    this._items = own;
     this._results = results;
     this._total = n;
     this._next = 0;
     this._done = 0;
     this._active = 0;
+    this._shared = shared;
+    let go = null;
+    if (shared) {
+      // Not before this point: if a refused batch moved _end, NEXT would stay behind it
+      // and the next batch would never end.
+      const base = this._end;
+      this._base = base;
+      this._end = (base + n) | 0;
+      go = { h: this._h, a: this._a, r: this._r, base: base, n: n };
+    } else {
+      this._items = own;
+    }
 
     const self = this;
     return new Promise(function (resolve, reject) {
       self._resolve = resolve;
       self._reject = reject;
       // Seed: give each worker its first job. The pump keeps them fed thereafter.
-      // A send can reply, report an error or throw at once, so look each time
-      // whether this batch is still the live one.
+      // In a shared batch: tell min(size, n) workers to start; they feed themselves.
+      // A send or a post can reply, report an error or throw at once, so look each
+      // time whether this batch is still the live one.
       const workers = self._workers;
       try {
-        for (let i = 0; self._resolve === resolve && i < workers.length && self._next < n; i++) {
-          self._dispatch(workers[i]);
+        for (let i = 0; self._resolve === resolve && i < workers.length && (shared ? i : self._next) < n; i++) {
+          if (shared) workers[i].transport.post("lwp:go", go);
+          else self._dispatch(workers[i]);
         }
       } catch (err) { self._onWorkerError(err); }
     });
@@ -292,6 +435,29 @@ class Pool {
   // map() gives up before the batch is live; nothing was sent.
   _refuse(e) {
     this._busy = false; return Promise.reject(e);
+  }
+
+  // Make room for n items in the shared arrays. false: no memory, the old arrays stay.
+  // Asks for more than n first, so that slowly growing batches do not allocate each time.
+  _grow(n) {
+    if (n > this._cap) {
+      let cap = Math.max(n, 2 * this._cap, MIN_CAPACITY);
+      for (;;) {
+        try {
+          const buf = new SharedArrayBuffer(2 * cap * Float64Array.BYTES_PER_ELEMENT);
+          const a = new Float64Array(buf, 0, cap);
+          const r = new Float64Array(buf, cap * Float64Array.BYTES_PER_ELEMENT, cap);
+          this._a = a;
+          this._r = r;
+          this._cap = cap;
+          return true;
+        } catch (e) {
+          if (cap === n) return false;
+          cap = n;
+        }
+      }
+    }
+    return true;
   }
 
   // --- hot path: per-item dispatch (allocation-free) -----------------------
@@ -349,12 +515,39 @@ class Pool {
     resolve(results);
   }
 
-  // A worker died, its transform threw or a send to it threw. Fail closed: a thrown
+  // Shared batch: is every item done? This atomic load also makes the plain writes to
+  // the results visible, so it comes before every read of them.
+  _landed() {
+    return Atomics.load(this._h, DONE) === this._end;
+  }
+
+  // The shared batch ends here, however it ends: stop the workers and take the last
+  // numbers out of the counters, for stats().
+  _freeze() {
+    Atomics.store(this._h, NEXT, this._end);   // the workers take no more items
+    this._done = (Atomics.load(this._h, DONE) - this._base) >>> 0;
+    this._active = 0;
+    this._next = this._total;
+  }
+
+  // Only after _landed(). Must not throw: it also runs inside _onWorkerError.
+  _finishShared() {
+    const r = this._r;
+    const results = this._results;
+    const n = this._total;
+    for (let i = 0; i < n; i++) results[i] = r[i];
+    results.length = n;                  // a stray raw reply may have written past the end
+    this._freeze();
+    this._finish();
+  }
+
+  // A worker died, its transform threw or a send or post to it threw. Fail closed: a thrown
   // transform is deterministic, so reassigning the item is pointless -- reject the whole batch
   // with the underlying error and poison the pool (its scratch buffer went down
   // with the worker; reuse is unsafe until dispose). Clears batch state like
   // _finish so dispose() can run cleanly. Errors outside a live batch are recorded
-  // as poison but have no batch to reject.
+  // as poison but have no batch to reject. A shared batch whose items are all done
+  // has nothing to lose: it resolves, and the pool is poisoned all the same.
   _onWorkerError(err) {
     if (this._disposed) return;
     let e;
@@ -366,6 +559,8 @@ class Pool {
     }
     if (!this._poison) this._poison = e;
     if (this._resolve === null) return;
+    if (this._shared && this._landed()) { this._finishShared(); return; }
+    if (this._shared) this._freeze();
     const reject = this._reject;
     this._busy = false;
     this._items = null;
@@ -375,9 +570,30 @@ class Pool {
     reject(e);
   }
 
+  // A typed message from a worker that runs spec.body. A transform's throw is a worker
+  // error like any other, also when the same one arrives by onError. "lwp:end" counts
+  // only for the live shared batch, with its own end value and with every item done.
+  _onPost(type, d) {
+    if (type === "lwp:err") {
+      this._onWorkerError(new Error((d && d.message) || "lite-worker-pool: worker transform threw"));
+      return;
+    }
+    if (type !== "lwp:end" || this._disposed || this._resolve === null) return;
+    const end = d;
+    if (!this._shared || end !== this._end || !this._landed()) return;
+    this._finishShared();
+  }
+
   // --- cold surface --------------------------------------------------------
 
   stats() {
+    if (this._shared && this._resolve !== null) {
+      // DONE first: the other order could count an item as done but not as taken.
+      const base = this._base;
+      const done = (Atomics.load(this._h, DONE) - base) >>> 0;
+      const taken = (Atomics.load(this._h, NEXT) - base) >>> 0;
+      return { size: this._size, queued: this._total - taken, active: taken - done, done: done };
+    }
     return {
       size: this._size,
       queued: this._busy ? this._total - this._next : 0,
@@ -386,8 +602,8 @@ class Pool {
     };
   }
 
-  // Idempotent full teardown: terminate every worker, drop handlers, reject any
-  // in-flight batch. A second call is a no-op and never throws.
+  // Idempotent full teardown: terminate every worker, drop handlers and the shared
+  // memory, reject any in-flight batch. A second call is a no-op and never throws.
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
@@ -396,9 +612,16 @@ class Pool {
       const w = workers[i];
       if (w.off) { try { w.off(); } catch (e) { /* detach is best-effort */ } }
       if (w.offError) { try { w.offError(); } catch (e) { /* detach is best-effort */ } }
+      if (w.offPost) { try { w.offPost(); } catch (e) { /* detach is best-effort */ } }
       try { w.transport.terminate(); } catch (e) { /* teardown never throws */ }
     }
     this._workers.length = 0;
+    // After the loop: a terminate() may call stats(), which reads the counters.
+    if (this._shared && this._resolve !== null) this._freeze();
+    this._h = null;
+    this._a = null;
+    this._r = null;
+    this._cap = 0;
     if (this._busy && this._reject) {
       const reject = this._reject;
       this._busy = false;
@@ -417,7 +640,8 @@ class Pool {
  * over anything -- it crosses a thread boundary). There is no per-map worker fn.
  *
  * @param {(item: number) => number} workerFn self-contained per-item transform
- * @param {{ size?: number, scratchBytes?: number, name?: string, spawn?: Function }} [opts]
+ * @param {{ size?: number, scratchBytes?: number, name?: string, spawn?: Function,
+ *   transport?: "auto" | "shared" | "transfer" }} [opts]
  * @returns {Pool}
  */
 export function createWorkerPool(workerFn, opts) {

@@ -8,7 +8,8 @@
 //   TS0 conservation -- 40000 jobs over 8 REAL worker_threads (closed loop, <= 8 per worker), worker 3
 //       killed mid-stream and respawned: every job settles EXACTLY once; a job on any other worker
 //       resolves with f(x); a job on worker 3 resolves with f(x) or fails LWP_WORKER_DOWN, nothing
-//       else; per-worker settle order == submission order (FIFO); the respawned worker serves again.
+//       else; no job fails before the kill or after the respawn; per-worker settle order ==
+//       submission order (FIFO); the respawned worker serves again.
 //   TS1 transform throw -- over real threads, a throwing item fails ONLY that job (LWP_TRANSFORM, the
 //       worker's message); every other job resolves; every worker is still READY.
 //   TS2 crash + respawn -- a thread that exits mid-stream (process.exit) goes DOWN through the exit
@@ -20,8 +21,8 @@
 //   TS5 gc + retention -- the set's own post/onSettle hop allocates < 8 B/op over the loopback
 //       (measureOps); 1000 respawn cycles and CYCLES create/dispose cycles leave a finalization
 //       residual <= RES (the T6 pattern).
-//   TS9 controls -- each gate, deliberately broken, MUST be caught: a dropped reply (TS0 times out),
-//       replies out of order (TS0 sees failures on a healthy worker), a pinned set (TS5 residual).
+//   TS9 controls -- each gate, deliberately broken, MUST be caught: a dropped reply (TS0 sees failures
+//       the kill did not cause), replies out of order (TS0 times out), a pinned set (TS5 residual).
 //
 // TORTURE_BREAK=set-drop|set-reorder|set-leak injects the matching break into the REAL tier.
 
@@ -97,7 +98,7 @@ async function stream(o) {
       if (id < last[i]) fifoBreaks++;
       last[i] = id;
       settled++;
-      if (code[id] !== null && !killed) early++;    // nobody was killed yet: never excused
+      if (code[id] !== null && (!killed || (respawnedFrom >= 0 && id >= respawnedFrom))) early++;    // not the kill's: never excused
       if (respawnedFrom >= 0 && i === KILL && id >= respawnedFrom && code[id] === null) servedAfter++;
       if (!killed && settled >= KILL_AT) { killed = true; set.kill(KILL); }
       if (killed && !respawning && settled >= RESPAWN_AT) {
@@ -129,7 +130,7 @@ function checkStream(r) {
   if (r.dupes) return r.dupes + " jobs settled twice";
   if (r.wrong) return r.wrong + " wrong results";
   if (r.unexpected) return r.unexpected + " failures outside the killed worker";
-  if (r.early) return r.early + " failures before the kill";
+  if (r.early) return r.early + " failures the kill did not cause";
   if (r.fifoBreaks) return r.fifoBreaks + " per-worker FIFO breaks";
   if (r.killedFails === 0) return "the kill failed no job (the kill did not land mid-stream)";
   if (r.servedAfter === 0) return "the respawned worker served nothing";
