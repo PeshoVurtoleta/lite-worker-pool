@@ -332,3 +332,131 @@ export function setLoopbackSpawn(workerFn, opts) {
   driver.factory = factory;
   return driver;
 }
+
+// ---------------------------------------------------------------------------
+// Shared mode of map(): a transport for createWorkerPool on real OS threads.
+// ---------------------------------------------------------------------------
+
+// Text put before the pool's own body in worker 0, when the caller wants it late: each
+// "lwp:go" is handled `ms` milliseconds after it arrived. When it has been handled, the
+// worker says so on "lwt:late", a type of this harness that the pool never sees. `past`
+// is true when a later batch had already given out tickets before this one was handled.
+// With `stall`, in the 1st, 3rd, 5th ... batch it handles (the first of each pair of S1),
+// the worker also holds still after every look at a ticket of its own batch (word 0),
+// before it can take it: it waits 1 ms at a time, at most `stall` times, until a later
+// batch has given out tickets. In the other batches nothing follows that it could wait
+// for. `stale` counts the looks at a ticket of its own batch after which a later batch
+// had begun: such a ticket must not be taken.
+function lateGoText(ms, stall) {
+  return (
+    "var __stale = 0, __end = 0, __first = false;\n" +
+    (stall > 0
+      ? "var __real = globalThis.Atomics, __cell = new Int32Array(new SharedArrayBuffer(4));\n" +
+        "var Atomics = Object.create(__real);\n" +      // seen by this worker's text only
+        "Atomics.load = function (h, k) {\n" +
+        "  var v = __real.load(h, k);\n" +
+        "  if (k !== 0 || !__first) return v;\n" +
+        "  for (var s = 0; s < " + stall + " && ((v - __end) | 0) < 0 && ((__real.load(h, 0) - __end) | 0) <= 0; s++) {\n" +
+        "    __real.wait(__cell, 0, 0, 1);\n" +
+        "  }\n" +
+        "  if (((v - __end) | 0) < 0 && ((__real.load(h, 0) - __end) | 0) > 0) __stale++;\n" +
+        "  return v;\n" +
+        "};\n"
+      : "") +
+    "var __on = ctx.on;\n" +
+    "ctx.on = function (type, fn) {\n" +
+    "  if (type !== 'lwp:go') return __on(type, fn);\n" +
+    "  return __on(type, function (d) {\n" +
+    "    var run = function () {\n" +
+    "      __end = (d.base + d.n) | 0; __stale = 0; __first = !__first;\n" +
+    "      var past = ((globalThis.Atomics.load(d.h, 0) - __end) | 0) > 0;\n" +
+    "      fn(d);\n" +
+    "      ctx.post('lwt:late', { past: past, stale: __stale });\n" +
+    "    };\n" +
+    (ms > 0 ? "    setTimeout(run, " + ms + ");\n" : "    run();\n") +
+    "  });\n" +
+    "};\n"
+  );
+}
+
+// Each pool worker on a real OS thread that runs the pool's OWN text, spec.body: nothing
+// of the algorithm is written here. A transform's throw ("lwp:err") and the end of a
+// batch ("lwp:end") reach the pool by onPost only, as the pool's contract says. A thread
+// that exits without being asked is a worker error (onError), so a silent death is heard.
+// opts (all optional):
+//   lateMs  -- worker 0 handles every "lwp:go" this many milliseconds late.
+//   stallMs -- worker 0 holds still up to this long between its look at a ticket and
+//              taking it (see lateGoText).
+//   body    -- (text) => text, to run a deliberately broken body.
+// The factory counts: go, raw (raw sends, one per item of a message batch), exits,
+// deaths (exits nobody asked for), late, latePast and stale (see lateGoText).
+export function sharedThreadSpawn(opts) {
+  const o = opts || {};
+  const lateMs = o.lateMs | 0;
+  const stallMs = o.stallMs | 0;
+  const threads = [];
+  const factory = function (spec) {
+    if (typeof spec.body !== "string") throw new Error("sharedThreadSpawn: this build gives no spec.body");
+    const own = o.body ? o.body(spec.body) : spec.body;
+    const body = (spec.index === 0 && (lateMs > 0 || stallMs > 0) ? lateGoText(lateMs, stallMs) : "") + own;
+    const worker = new NodeWorker(THREAD_ENTRY, { workerData: { body } });
+    const raw = new Set();
+    const errs = new Set();
+    const posts = new Set();
+    const emitErr = (e) => errs.forEach((fn) => fn(e));
+    const thread = { asked: false, exited: null, stop() { thread.asked = true; worker.terminate(); } };
+    thread.exited = new Promise((resolve) => {
+      worker.on("exit", (code) => {
+        factory.exits++;
+        resolve();
+        if (thread.asked) return;
+        factory.deaths++;
+        emitErr(new Error("worker thread exited with code " + code));
+      });
+    });
+    threads.push(thread);
+    worker.on("error", (e) => emitErr(e instanceof Error ? e : new Error(String(e))));
+    worker.on("messageerror", (e) => emitErr(new Error("worker messageerror: " + String(e))));
+    worker.on("message", (msg) => {
+      if (msg instanceof ArrayBuffer || ArrayBuffer.isView(msg)) { raw.forEach((fn) => fn(msg)); return; }
+      if (!msg || typeof msg.t !== "string") return;
+      if (msg.t === "lwt:late") {
+        factory.late++;
+        if (msg.d.past) factory.latePast++;
+        factory.stale += msg.d.stale;
+        return;
+      }
+      posts.forEach((fn) => fn(msg.t, msg.d));
+    });
+    return {
+      runsBody: true,
+      send(buf, transfer) { factory.raw++; worker.postMessage(buf, transfer || [buf]); },
+      onRaw(fn) { raw.add(fn); return () => raw.delete(fn); },
+      onError(fn) { errs.add(fn); return () => errs.delete(fn); },
+      post(type, data) { if (type === "lwp:go") factory.go++; worker.postMessage({ t: type, d: data }); },
+      onPost(fn) { posts.add(fn); return () => posts.delete(fn); },
+      terminate() { thread.stop(); },
+    };
+  };
+  factory.go = 0;
+  factory.raw = 0;
+  factory.exits = 0;
+  factory.deaths = 0;
+  factory.late = 0;
+  factory.latePast = 0;
+  factory.stale = 0;
+  // Wait until every thread has exited, at most ms. Resolves with the number still running.
+  factory.gone = function (ms) {
+    return new Promise((resolve) => {
+      const end = () => { clearTimeout(timer); resolve(threads.length - factory.exits); };
+      const timer = setTimeout(end, ms);
+      Promise.all(threads.map((t) => t.exited)).then(end);
+    });
+  };
+  // Stop every thread directly, also when the pool or its terminate() is broken.
+  factory.stop = function (ms) {
+    for (const t of threads) t.stop();
+    return factory.gone(ms);
+  };
+  return factory;
+}
