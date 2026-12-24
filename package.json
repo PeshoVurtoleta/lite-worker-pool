@@ -29,6 +29,7 @@
     "torture": "node --expose-gc test/torture.mjs",
     "torture:set": "node --expose-gc test/torture-set.mjs",
     "torture:shared": "node --expose-gc test/torture-shared.mjs",
+    "browser": "node test/browser.mjs",
     "soak": "node --expose-gc test/torture.mjs"
   },
   "keywords": [

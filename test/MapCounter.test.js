@@ -416,7 +416,10 @@ async function laneStrayReply(create, extra) {
   d.drain();
   const o = await settle(p);
   pool.dispose();
-  return { kind: o.kind, length: o.value && o.value.length, head: o.value && o.value.slice(0, 2).join(",") };
+  return {
+    kind: o.kind, length: o.value && o.value.length, head: o.value && o.value.slice(0, 2).join(","),
+    go: d.go, raw: d.raw,
+  };
 }
 
 // C-15: a worker dies early; main stops the others with the counter.
@@ -935,6 +938,73 @@ async function laneDisposeUnsubscribes(create, extra) {
   return { built, before, after: live };
 }
 
+// C-15: the 2nd post() throws before worker 0 has run its start. Main moves the counter
+// to the end, so worker 0 takes no item when its start is delivered.
+async function lanePostThrowsStops(create, extra) {
+  let calls = 0;
+  return withHook((x) => { calls++; return x; }, async () => {
+    const { pool, d } = mk(create, extra, { failPostAt: 2 }, {}, hooked);
+    const p = pool.map(seq(5));
+    p.catch(() => {});
+    d.drain();
+    const outcome = said(await settle(p));
+    pool.dispose();
+    return { calls, outcome, go: d.go, raw: d.raw };
+  });
+}
+
+// C-18: a "transfer" pool, which has no counters, takes back onPost too.
+async function laneDisposeUnsubscribesTransfer(create, extra) {
+  const d = sharedLoopback(extra);
+  let live = 0;
+  const spawn = (spec) => {
+    const transport = d.factory(spec);
+    const onPost = transport.onPost;
+    transport.onPost = (fn) => {
+      const off = onPost(fn);
+      live++;
+      return () => { live--; off(); };
+    };
+    return transport;
+  };
+  const pool = create(f, { size: 2, spawn, transport: "transfer" });
+  const built = pool.transport;
+  const before = live;
+  pool.dispose();
+  return { built, before, after: live, go: d.go, raw: d.raw };
+}
+
+// C-17: stats() after a resolved batch across 2^31, where the counter turns negative:
+// done is still the batch's length.
+async function laneStatsAfterWrap(create, extra) {
+  const { pool, d } = mk(create, extra);
+  setCounters(pool, 2 ** 31 - 3);
+  const p = pool.map(seq(8));
+  p.catch(() => {});
+  d.drain();
+  const out = grade(await settle(p), tripled(seq(8)));
+  const stats = counts(pool.stats());
+  pool.dispose();
+  return { out, stats, go: d.go, raw: d.raw };
+}
+
+// C-1b: an "lwp:end" that arrives while map() is still copying is ignored, although it
+// carries the end value of the batch before, which is where the counters still stand.
+async function laneEndInCopy(create, extra) {
+  const { pool, d } = mk(create, extra);
+  const a = pool.map(seq(4));
+  d.drain();
+  const first = grade(await settle(a), tripled(seq(4)));
+  const b = pool.map([1, { valueOf() { d.worker(0).say("lwp:end", 4); return 2; } }]);
+  b.catch(() => {});
+  d.drain();
+  const o = await settle(b);
+  const poisoned = o.kind === "rejected" && o.error.message.startsWith(POISONED);
+  const second = poisoned ? "poisoned" : grade(o, [4, 7]);
+  pool.dispose();
+  return { first, second, go: d.go, raw: d.raw };
+}
+
 // S4: a message that is a Symbol leaves the worker as text; structured clone, which the
 // loopback does not do, would refuse the Symbol itself.
 async function laneSymbolMessage(create, extra) {
@@ -1231,7 +1301,7 @@ const LANES = [
   },
   {
     row: "C-14 c: the results keep the batch's length", lane: laneStrayReply,
-    right: { kind: "resolved", length: 2, head: "1,4" },
+    right: { kind: "resolved", length: 2, head: "1,4", go: 2, raw: 0 },
     mod: [["results.length = n;", ""]],
     shows: { length: 10 },
   },
@@ -1451,6 +1521,33 @@ const LANES = [
     },
     mod: [["this._end = (base + n) | 0;", "this._end = base + n;"]],
     shows: { high: "pending stats 2/1/5 end negative false go 2 raw 0" },
+  },
+  {
+    row: "C-15: a failed 2nd post() stops worker 0 (not a table row)", lane: lanePostThrowsStops,
+    right: { calls: 0, outcome: "rejected: post boom", go: 2, raw: 0 },
+    mod: [[SEED_CATCH, "catch (err) { if (shared && !self._landed()) self._shared = false; self._onWorkerError(err); }"]],
+    shows: { calls: 5 },
+  },
+  {
+    row: "C-18: a \"transfer\" pool unsubscribes onPost (not a table row)", lane: laneDisposeUnsubscribesTransfer,
+    right: { built: "transfer", before: 2, after: 0, go: 0, raw: 0 },
+    mod: [["if (w.offPost) { try {", "if (w.offPost && this._h !== null) { try {"]],
+    shows: { after: 2 },
+  },
+  {
+    row: "C-17: stats() after a batch across 2^31 (not a table row)", lane: laneStatsAfterWrap,
+    // 2^31 - 3 + 8 reads back as 2^31 + 5 - 2^32; only an unsigned difference gives 8
+    right: { out: "right", stats: "0/0/8", go: 2, raw: 0 },
+    mod: [["this._done = (Atomics.load(this._h, DONE) - this._base) >>> 0;",
+      "this._done = Atomics.load(this._h, DONE) - this._base;"]],
+    shows: { stats: "0/0/-4294967288" },
+  },
+  {
+    row: "C-1b: an end value during the copy is ignored (not a table row)", lane: laneEndInCopy,
+    right: { first: "right", second: "right", go: 4, raw: 0 },
+    mod: [['if (type !== "lwp:end" || this._disposed || this._resolve === null) return;',
+      'if (type !== "lwp:end" || this._disposed || !this._busy) return;']],
+    shows: { second: "poisoned" },
   },
   {
     row: "C-19b, S11: the default spawn (not a table row)", lane: laneDefaultSpawn,

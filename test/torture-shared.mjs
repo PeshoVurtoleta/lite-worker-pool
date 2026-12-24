@@ -279,8 +279,9 @@ async function lateHandled(where, spawn, count, limit) {
 // Second half of S1: worker 0 is late between the look and the taking. In each pair it
 // looks at a ticket of the first batch and waits, at most 50 times 1 ms, until the others
 // have finished that batch and the second one has begun. A worker that then takes a ticket
-// without comparing takes one of the wrong batch, and that batch, or the next, never ends. Worker 0 has
-// handled both starts before the next pair, or it would only ever see batches long over.
+// without comparing takes one of the wrong batch, and that batch, or the next, never ends.
+// Worker 0 has handled both starts before the next pair, or it would only ever see batches
+// long over.
 async function s1stall(o) {
   const PAIRS = 50;
   const N = 64;
