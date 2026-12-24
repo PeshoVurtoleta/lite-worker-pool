@@ -2,36 +2,47 @@
 
 > Zero-GC data-parallel worker pool built on @zakkster/lite-worker. Bind one
 > worker body ONCE, `map` an array across every core, and get results back in
-> input order with nothing allocating in the per-item dispatch loop. Zero
-> dependencies, single file, full TypeScript types. Where lite-worker gives you
-> one off-thread core with a clean main thread, lite-worker-pool gives you N of
-> them behind a single `map(items) -> Promise<results>` call. v1.0.0 is the
-> initial release: index-ordered map, a saturating job queue, and a per-worker
-> transferable scratch buffer ping-ponged in/out so steady-state dispatch is
-> allocation-free. v1.1.0 adds `createWorkerSet`, a SERVICE mode: the caller (a load
-> balancer such as @zakkster/lite-pick) chooses the worker per job, with per-worker
-> slots + a capped FIFO queue, failure isolation, respawn, and 0-alloc health probes.
+> input order. Zero dependencies (lite-worker is a peer), single file, full
+> TypeScript types. Where lite-worker gives you one off-thread core with a clean
+> main thread, lite-worker-pool gives you N of them behind a single
+> `map(items) -> Promise<results>` call. map() has two paths: a ticket counter in
+> shared memory (in a browser, a cross-origin isolated page), else messages with
+> one transferable scratch buffer per worker. v1.1.0 adds `createWorkerSet`, a
+> SERVICE mode: the caller (a load balancer such as @zakkster/lite-pick) chooses
+> the worker per job, with per-worker slots + a capped FIFO queue, failure
+> isolation, respawn, and 0-alloc health probes.
 
 ## Mental model
 
 One transform, bound once, running on N workers. `createWorkerPool(workerFn)`
-serializes `workerFn` (the per-item transform `(item) => result`) into every
-worker -- there is NO per-`map` worker function. `pool.map(items)` hands the
-items to a job queue: each worker pulls the next unassigned index the instant it
-finishes its current one, so no worker idles while work remains. Results are
-written into a preallocated array BY INDEX -- output order === input order no
-matter what order the workers finish in.
+puts the source of `workerFn` (the per-item transform `(item) => result`) into the
+body every worker runs -- there is NO per-`map` worker function. A worker takes the
+next item when it has finished one, so no worker idles while items remain. Results
+are written into a preallocated array BY INDEX -- output order === input order no
+matter what order the workers finish in. `map()` copies the items when it is called,
+on every path.
 
-Each worker owns ONE transferable scratch ArrayBuffer, allocated once at pool
-construction, that ping-pongs main<->worker via ownership transfer (like
-lite-worker's frame pool). The main side writes `[index, value]` into the two
-Float64 slots, transfers the buffer to the worker; the worker applies the
-transform to the value slot and transfers the same buffer back; the main side
-files the result under `index` and immediately re-uses that buffer for the next
-queued item. The dispatch loop reuses a single transfer list, so per-item
-dispatch allocates nothing. `map()` itself allocates a private copy of the items (8
-bytes each), the results array and one Promise per batch (cold, once) -- that is the
-only per-batch cost.
+Two paths, chosen once per pool (`pool.transport`):
+
+- "shared": the items are copied into shared memory, one start message goes to each
+  of min(size, n) workers, each worker takes item numbers from a shared counter by
+  compare-exchange and stores its result at that number, one worker sends one end
+  message. No message per item.
+- "transfer" (messages): each worker owns ONE transferable scratch ArrayBuffer,
+  allocated once at construction. The main side writes `[index, value]` into its two
+  Float64 slots and transfers it; the worker transforms the value slot and transfers
+  it back; the main side files the result under `index` and reuses the buffer for
+  the next item. The dispatch step reuses one transfer list and allocates nothing.
+
+`map()` allocates the results array and one Promise per batch. Over messages it also
+allocates a copy of the items (8 bytes each); over shared memory the items and
+results live in arrays that the pool keeps (16 bytes per item of room) and grows only
+when a batch needs more.
+
+The counter is a plain atomic ticket counter. The vocabulary and the reference design
+are Dmitry Vyukov's bounded MPMC queue
+(https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue); his
+queue is NOT used here.
 
 ## Core API
 
@@ -45,39 +56,69 @@ only per-batch cost.
     - `size?` -- worker count. Fail-closed: a missing/NaN/negative/zero value floors
       to `navigator.hardwareConcurrency`, then to 1. Never 0.
     - `scratchBytes?` -- per-worker scratch byte length. Floors to 16 (two Float64
-      slots: index + value).
+      slots: index + value). Used by the message path.
     - `name?` -- pool name for worker naming. Default `"lite-worker-pool"`.
+    - `transport?` -- `"auto"` (default), `"shared"` or `"transfer"`; any other value,
+      null too, throws a TypeError. "auto" is shared when all of: crossOriginIsolated
+      is not false; SharedArrayBuffer and Atomics exist; the shared counters could be
+      allocated; every worker's transport has `runsBody: true`, `post` and `onPost`
+      (the default factory has). Else messages. "shared" throws from the constructor
+      and names what is missing. "transfer" is always messages. In a browser, isolate
+      the page with `Cross-Origin-Opener-Policy: same-origin` and
+      `Cross-Origin-Embedder-Policy: require-corp`.
     - `spawn?` -- injectable worker factory `(spec) => PoolWorker`. Defaults to a
       real lite-worker over a Blob URL. Inject it to run the pool over a
       node:worker_threads bridge (or any transport) -- this is what makes the pool
       testable without a browser, mirroring lite-worker's `frameChannel(transport)`.
-      `spec` is `{ workerFn, index, name, scratchBytes }`; the returned `PoolWorker`
-      is `{ send(buf, transfer?), onRaw(fn) -> off, onError(fn) -> off, terminate() }`.
+      `spec` is `{ workerFn, index, name, scratchBytes, body }`; the returned
+      `PoolWorker` is `{ send(buf, transfer?), onRaw(fn) -> off, onError(fn) -> off,
+      terminate(), runsBody?: true, post?(type, data), onPost?(fn(type, data)) -> off }`.
       `onError` is REQUIRED and load-bearing: the pool subscribes to it so a worker
       throw or death fails the batch closed instead of hanging. An injected factory
       that omits `onError` reintroduces that hang -- wire it (forward the transport's
       uncaught-error / thread `error` events). The default factory wires it for you.
-      Unknown `opts` keys throw with a did-you-mean hint (fail closed on misconfig).
+    - Worker-side protocol, for shared memory: `spec.body` is source text, run as
+      `new Function("ctx", body)(ctx)`, one text for both paths; `ctx` needs
+      `onRaw`, `on`, `send` and `post`. Messages: a raw ArrayBuffer in, the same
+      buffer back; a throw is `ctx.post("lwp:err", ...)`. Shared: `ctx.on("lwp:go", ...)`
+      starts a batch; a worker posts "lwp:err" for a throw, and the worker that
+      finishes the last item posts "lwp:end". `onPost` must deliver both. `post` must
+      keep a SharedArrayBuffer shared. Declare `runsBody` only if the worker really
+      runs `body`, else map() never gets an answer and hangs.
+    - Unknown `opts` keys throw with a did-you-mean hint (fail closed on misconfig).
+      A constructor that throws terminates the workers it had started.
 - `Pool`:
   - `map(items) -> Promise<results[]>` -- dispatch every item; results are filled by
     index (input order preserved). One batch at a time: a second concurrent `map`
     rejects. An empty array resolves to `[]`. The items are copied before the first
-    send, so changing the array afterwards does not change the batch. Fails closed --
-    the returned promise REJECTS if the pool is disposed, if `items` is null / not
-    array-like, if an item cannot be converted to a number (`1n`) or the length cannot
-    be allocated (the pool stays usable), or if a worker throws or dies mid-batch or a
-    send to it throws. A worker error also POISONS the pool (its
-    scratch buffer went down with the worker, so reuse is unsafe): every later
-    `map()` rejects until you `dispose()` and recreate. A thrown transform is
-    deterministic, so the batch is rejected with that error rather than retried.
+    one is sent, so changing the array afterwards does not change the batch. Fails
+    closed -- the returned promise REJECTS if the pool is disposed, if `items` is null /
+    not array-like, if an item cannot be converted to a number (`1n`) or the length
+    cannot be allocated (the pool stays usable), if `transport: "shared"` and the shared
+    arrays for this batch cannot be allocated (the pool stays usable; under "auto" that
+    batch runs over messages), or if a worker throws or dies mid-batch or a send or post
+    to it throws. A worker error also POISONS the pool: every later `map()` rejects
+    until you `dispose()` and recreate. A thrown transform is deterministic, so the
+    batch is rejected with that error rather than retried. One exception: a shared
+    batch whose items were all done when the error arrived RESOLVES (the pool is
+    still poisoned).
+  - In a shared batch a worker does not return to its event loop: a timer or promise
+    callback the transform started waits until that worker runs out of items.
+  - `transport` -- `"shared" | "transfer"`, what the pool was built with.
   - `stats() -> { size, queued, active, done }` -- cold progress snapshot. `queued`
-    is items not yet assigned (0 when idle), `active` is jobs in flight, `done` is
-    replies filed in the current/last batch.
+    is items not yet taken (0 when idle), `active` is items being computed (after a
+    throw in a shared batch an upper bound until the batch rejects; after a message batch
+    rejects it keeps its last value), `done` is items finished in the current/last batch.
   - `size` -- the resolved worker count.
-  - `dispose()` -- idempotent full teardown: terminate every worker, drop handlers,
-    reject an in-flight batch. A second call is a no-op and never throws.
+  - `dispose()` -- idempotent full teardown: terminate every worker, drop handlers and
+    the shared memory, reject an in-flight batch. A second call is a no-op and never
+    throws. Playwright's build of Firefox 153.0 can lose the page's content process
+    when workers are terminated early, also without this library; release Firefox
+    162.0.2 and ESR 153.9.0 did not (macOS, headless; no other version was tried).
+  - Limit (accepted): a worker held up while the pool gives out 2^32 more item numbers
+    takes the running batch for its own; that batch can hang or resolve wrong.
 
-## Ownership: the ping-pong
+## Ownership: the ping-pong (messages)
 
 `send(buf)` transfers, so the buffer detaches on the sender and re-materializes at
 the receiver as a fresh ArrayBuffer identity (the memory is moved, not copied).
@@ -91,13 +132,14 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
 
 - Self-contained transform: no capture of surrounding scope, no bare `import`.
   Everything the worker needs must be inside `workerFn` or passed as the item value.
-- Numeric items: the scratch protocol moves items and results as Float64 values in
-  the two scratch slots. Pack richer payloads yourself if you extend the protocol.
+- Numeric items: items and results are Float64 values, in the scratch slots or in the
+  shared arrays. Pack richer payloads yourself if you extend the protocol.
 - One batch at a time: await a `map` before starting the next.
 - Fail closed: a missing/NaN/negative worker count floors to >=1, never 0; a
-  disposed pool rejects rather than silently no-ops; a worker throw/death rejects
-  the batch and poisons the pool (dispose + recreate to continue) rather than
-  hanging or dropping the item; unknown `opts` keys throw.
+  disposed pool rejects rather than silently no-ops; a worker throw, or a death the
+  transport reports, poisons the pool (dispose + recreate to continue) and rejects the
+  batch (a shared batch whose items were all done resolves) rather than hanging or
+  dropping the item; unknown `opts` keys throw.
 - Peer dependency on `@zakkster/lite-worker` (the default factory builds workers via
   `defineWorker`). Inject `opts.spawn` to run over another transport.
 
@@ -115,18 +157,30 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
 
 - WorkerPool.js -- single-file ESM source (exports `createWorkerPool`, `VERSION`, default export).
 - WorkerPool.d.ts -- full strict TypeScript declarations.
-- test/torture.mjs -- the torture suite: T0 conservation (10k items over a real
-  node:worker_threads bridge), T1 ordering (out-of-order completion), T2 saturation
-  (no starved worker, queue drains), T3 worker-error (a throwing transform makes
-  `map()` REJECT within a bounded wait -- proves it fails closed, never hangs),
-  T6 retention (< 8 B/op over 10k dispatch hops + create/dispose leak check),
-  T9 controls (conservation/ordering/retention/worker-error gates each proven able
-  to fail). Prints exactly `ok`, exit 0. `npm run torture`.
+- test/torture.mjs -- the torture suite for the message path: T0 conservation (10k
+  items over a real node:worker_threads bridge), T1 ordering (out-of-order
+  completion), T2 saturation (no starved worker, queue drains), T3 worker-error (a
+  throwing transform makes `map()` REJECT within a bounded wait -- proves it fails
+  closed, never hangs), T6 retention (< 8 B/op over 10k dispatch hops +
+  create/dispose leak check), T9 controls (conservation/ordering/retention/
+  worker-error gates each proven able to fail). Prints exactly `ok`, exit 0.
+  `npm run torture`.
+- test/torture-shared.mjs -- the shared path: real threads (conservation, a late
+  worker, across 2^31, throw, silent death, dispose), retention in-process, ten
+  controls. `npm run torture:shared`.
+- test/MapCounter.test.js -- the shared path in-process, one message at a time, each
+  lane also on a broken copy. Part of `npm test`. It and torture:shared see
+  different faults; a release runs both.
+- test/browser.mjs -- `npm run browser`, by hand: Chromium and Firefox with the
+  default factory. Needs LW_PLAYWRIGHT. Not Safari.
 - bench/gc-gate.mjs -- fast release retention gate via @zakkster/lite-gc-profiler. `npm run gate`.
+- research/map-counter.md -- the design of the shared path and its limits.
 
 License: MIT (c) Zahary Shinikchiev
 
 ## Service mode: createWorkerSet (1.1.0)
+
+It uses messages only; `transport` is not one of its options.
 
 - `createWorkerSet(workerFn, opts?) -> WorkerSet`. `workerFn(item, ctl) -> number` is serialized once into every
   worker (self-contained, like map's); `ctl` is that worker's control values (an empty Float64Array until set).
@@ -161,7 +215,8 @@ License: MIT (c) Zahary Shinikchiev
   idempotent; every pending job fails LWP_DISPOSED (post jobs through onSettle).
 - Measured (Node 26.8, 12 cores, 4 worker_threads): 1 job in flight per worker 207k jobs/s, 2 in flight 397k
   (empty transform); ~0.1 ms of work: 34k -> 39k. JS heap bytes per job on the main thread: Node's MessagePort alone
-  363 (Node 26) / 479 (Node 22), a whole set job 448 / 596, a map() item 465 / 600 (about 470 / 615 when the
-  items are a Float64Array; plus 8 for the copy of the item, outside the JS heap); reported, not gated.
+  363 (Node 26) / 479 (Node 22), a whole set job 448 / 596, a map() item over messages 465 / 600 (about 470 / 615 when
+  the items are a Float64Array; plus 8 for the copy of the item, outside the JS heap; measured on 1.1.0 / 1.1.1, no
+  figure is given for shared memory); reported, not gated.
 - Composes with @zakkster/lite-pick: `pool.run((i, signal) => set.submit(i, job, { signal }), { tries })` --
   lite-pick selects, the set executes; neither imports the other. Design + prior art: research/worker-set.md.

@@ -5,6 +5,50 @@ All notable changes to `@zakkster/lite-worker-pool` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+`map()` can run over shared memory: the workers take item numbers from a counter and there is no message per item.
+Under the default it is used where it can be, so read "Changed" before you upgrade a cross-origin isolated page.
+
+The counter is a plain atomic ticket counter. The vocabulary and the reference design are Dmitry Vyukov's
+[bounded MPMC queue](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue); his queue is
+NOT used here.
+
+### Added
+
+- The option `transport: "auto" | "shared" | "transfer"` for `createWorkerPool`. `"auto"` (default) uses shared
+  memory when `crossOriginIsolated` is not `false`, `SharedArrayBuffer` and `Atomics` exist, the counters could be
+  allocated and every worker can run it; else messages. `"shared"` throws and names what is missing. `"transfer"`
+  is always messages. In a browser, shared memory needs `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`.
+- `pool.transport`, `"shared"` or `"transfer"`: what the pool was built with. A batch whose shared arrays cannot be
+  allocated runs over messages under `"auto"` and rejects under `"shared"`; the pool stays usable.
+- For custom transports: `spec.body` (the worker body as source text), and on the returned worker `runsBody: true`,
+  `post(type, data)` and `onPost(fn(type, data))`. A transport without them keeps working over messages.
+- Scripts `npm run torture:shared` (the shared path over real threads) and `npm run browser` (Chromium and Firefox,
+  by hand; needs `LW_PLAYWRIGHT`; Safari is not covered).
+- `research/map-counter.md`: the design and its limits.
+
+### Changed
+
+- Not new, true on every page since 1.1.1: the items are copied when `map()` is called.
+- Shared memory only: a worker does not return to its event loop inside a batch. A timer or promise callback that
+  the transform started waits until that worker runs out of items.
+- Shared memory only: a worker error that arrives after the last item is done no longer rejects that batch. It
+  resolves, and the next `map()` rejects.
+- Shared memory only: memory stays held between batches, 16 bytes per item of room, until `dispose()`.
+- Shared memory only: the main thread copies the items in and the results out, each in one piece.
+- On every page, with the default transport: a transform that itself calls `postMessage({ t: "error" })` was ignored
+  in 1.1.1. Now it is a worker error: the pool is poisoned and the batch rejects (over shared memory the batch
+  resolves if every item was already done when the message arrived).
+- On every page: `workerFn.toString()` also runs when you inject `spawn`. One that throws now fails
+  `createWorkerPool`, and no worker is started.
+
+### Known limit
+
+- Shared memory only: a worker held up while the pool gives out 2^32 more item numbers takes the running batch for
+  its own. That batch can hang or resolve with wrong results.
+
 ## [1.1.1] - 2026-12-22
 
 `map()` now rejects in every case found where 1.1.0 hung, stayed busy or threw. No new option and no new export.

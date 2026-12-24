@@ -1,10 +1,12 @@
 # lite-worker-pool roadmap
 
 Baseline: `main` is 1.1.1, with `createWorkerSet` service mode (from 1.1.0, `f53c98c`).
+The shared-memory path of `map()` (track S, row 1) is built and listed under
+[Unreleased] in CHANGELOG.md; it is not published.
 Depends on `@zakkster/lite-worker` ^1.4.0.
 
 Positioning: zero-GC data-parallel fan-out over lite-worker. `map()` runs a
-batch through a saturating job queue. `createWorkerSet` does targeted
+batch, one item at a time to each free worker. `createWorkerSet` does targeted
 submit / post with per-worker FIFO and never steals work, to keep per-key
 placement (README "What this is not").
 
@@ -29,16 +31,19 @@ credit Leslie Lamport's SPSC ring (1983) and Paul Adenot's `ringbuf.js`.
 
 Ruled by the maintainer on 2026-12-22 (details under "Decisions" below):
 
-- **S-D1, S-D2** Row 2 of the table below, `createWorkerSet` over lanes, is
-  PARKED. Reopen only on a new mechanism.
-- **S-D3** Row 1, how `map()` hands out items, is researched next: a ticket
-  counter and two items in flight over messages, side by side.
+- **S-D1** Row 2 of the table below, `createWorkerSet` over lanes, is PARKED.
+  Reopen only on a new mechanism.
+- **S-D2** For `map()`: `transport` defaults to `"auto"`, so an isolated page
+  uses shared memory. (`createWorkerSet` has no `transport` option.)
+- **S-D3** Row 1, how `map()` hands out items: the ticket counter only. Two
+  items in flight over messages, with a guard, is recorded and parked
+  (research/map-counter.md).
 - The peer range stays `@zakkster/lite-worker` ^1.4.0: nothing that ships needs
   `mailbox()` (1.5.0).
 
 S-D4 stays open.
 
-## Track S -- SharedArrayBuffer transport (row 2 parked, row 1 in research)
+## Track S -- SharedArrayBuffer transport (row 1 built, row 2 parked)
 
 **Sequencing (maintainer, 2026-10-18):** the lite-signal 1.6.0 release has the highest
 priority. Track S does not start before it ships, and it is blocked on lite-worker
@@ -48,7 +53,7 @@ single-producer `mailbox()` shipped in lite-worker 1.5.0.
 
 ### Problem (already disclosed by this package)
 
-- Results come back as transferred ArrayBuffers: a per-worker scratch buffer
+- On the message path results come back as transferred ArrayBuffers: a per-worker scratch buffer
   ping-pongs, through `handle.send` of the default transport.
 - This package's own dispatch code is gated < 8 B/op over the loopback. The
   real-thread cost is mostly Node's MessagePort: on the main thread 363 B/job
@@ -66,38 +71,39 @@ single-producer `mailbox()` shipped in lite-worker 1.5.0.
 Applying `../LiteWorker/RESEARCH.md` section 3 (pick the weakest structure
 that covers the topology):
 
-Status 2026-12-22: row 1 is in research, row 2 is PARKED (E12), row 3 is not
-proposed.
+Status 2026-12-23: row 1 is built and not published, row 2 is PARKED (E12),
+row 3 is not proposed.
 
 | Mode | Topology | Structure | Why not Vyukov MPMC here |
 |---|---|---|---|
-| `map(items)` | a fixed batch of K items -> any of N workers | an **atomic ticket counter**: `i = Atomics.add(next, 0, 1)` over a shared `Float64Array` of items; results written by index into a shared results array; a done counter | The batch is known up front, so there is nothing to enqueue. A counter is wait-free and needs no per-cell protocol. |
+| `map(items)` | a fixed batch of K items -> any of N workers | an **atomic ticket counter**: a ticket is taken by compare-exchange over a shared `Float64Array` of items; results written by index into a shared results array; a done counter | The batch is known up front, so there is nothing to enqueue. A counter needs no per-cell protocol. |
 | `createWorkerSet` submit / post | targeted job -> worker i; result worker i -> main | **one SPSC lane per worker, per direction** (lite-worker `mailbox()`) | Placement is fixed and stealing is forbidden, so each end has exactly one claimant. Per-worker FIFO (E8) is the lane order itself. |
 | (hypothetical) pull-mode service set | streaming jobs -> any free worker | **Vyukov bounded MPMC**, with recovery | This is the one mode his queue exists for. It contradicts "never steals" and needs the death recovery in `../LiteWorker/RESEARCH.md` 4.1. Not proposed. |
 
 ### Failure contract (must not regress)
 
-Written for rows 1 and 2 together. The `createWorkerSet` point and the
-`transport` option belong to row 2, which is parked: there is no such option
-now (S-D2).
+Written for rows 1 and 2 together. The `createWorkerSet` point belongs to
+row 2, which is parked.
 
 - `map()`: a worker throw or death **rejects the batch** today. Keep that
-  contract. The ticket counter needs no in-flight recovery, because the batch
+  contract (a shared batch whose items were all done when the error arrived
+  resolves, and the pool is poisoned). The ticket counter needs no in-flight recovery, because the batch
   fails closed.
 - `createWorkerSet`: per-worker isolation, kill and respawn. On respawn, the
   main side resets that worker's lanes, which is safe because the only other
   party is dead. A job claimed but not published is invisible in an SPSC lane
   and is rejected like today's in-flight job. This avoids the Vyukov
   claim-then-die wedge, measured in `../LiteWorker/RESEARCH.md` 7.2.
-- Without cross-origin isolation, everything falls back to today's transfer
-  path with the same results. The option mirrors frameChannel's mode:
+- Without cross-origin isolation, `map()` falls back to the transfer path with
+  the same results. The option mirrors frameChannel's mode:
   `transport: "auto" | "shared" | "transfer"`, where `"shared"` throws without
   isolation and `"auto"` degrades (S-D2).
 
 ### Gates (planned)
 
-Written for rows 1 and 2 together. With row 2 parked, the plan for row 1 picks
-the ones that apply.
+Written for rows 1 and 2 together, before the work. What row 1 has:
+`test/MapCounter.test.js` in `npm test`, `npm run torture:shared` and
+`npm run browser`; no timing gate. research/map-counter.md says what each sees.
 
 DETERMINISTIC tier, in `npm test`:
 
@@ -126,13 +132,11 @@ REPORTED tier:
 
 1. DONE: lite-worker track M shipped `mailbox()` (1.5.0).
 2. DONE: research on `createWorkerSet` over SPSC lanes. Result: PARKED (E12).
-3. **Next:** research on how `map()` hands out items (S-D3): two items in
-   flight over messages against a shared ticket counter. Then the maintainer
-   rules, then a plan.
-4. If the ticket counter is chosen: an ADR for shared memory in `map()`,
-   crediting Vyukov, then gates and docs. The README entry "Not a
-   SharedArrayBuffer pool" changes only then. The counter needs no
-   `mailbox()`, so the peer range can stay.
+3. DONE: research on how `map()` hands out items (S-D3): the ticket counter,
+   two items in flight over messages, and chunks. Ruled: the counter only.
+4. DONE (not published): the ticket counter in `map()`, its ADR
+   (research/map-counter.md), its gates and docs. The counter needs no
+   `mailbox()`, so the peer range stays.
 
 ## Decisions
 
@@ -140,11 +144,12 @@ REPORTED tier:
   story to COOP/COEP. On GitHub Pages that means a service-worker header shim
   (E10). RULED 2026-12-22 for `createWorkerSet` over lanes: "Park it".
 - **S-D2** Default `transport`: `"auto"` (degrades) or `"transfer"` (opt-in
-  only). RULED 2026-12-22 with S-D1: parked, so there is no `transport`
-  option.
+  only). RULED 2026-12-22 with S-D1: parked, so no `transport` option then.
+  RULED later on 2026-12-22, for the `map()` counter: `"auto"`.
 - **S-D3** `map()` ticket counter first (independent, recommended) or wait
   and ship the `map()` counter and the `createWorkerSet` lanes together. RULED
   2026-12-22: "Research both next", the ticket counter beside two items in
-  flight over messages.
+  flight over messages. RULED later on 2026-12-22, after that research:
+  "Counter only".
 - **S-D4** OPEN. Whether a pull-mode service set (the true Vyukov MPMC use) is
   ever wanted. Today's answer in README is no: the set never steals.
