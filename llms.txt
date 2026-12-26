@@ -177,6 +177,8 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
 - test/MapCounter.test.js -- the shared path in-process, one message at a time, each
   lane also on a broken copy. Part of `npm test`. It and torture:shared see
   different faults; a release runs both.
+- test/MapEdges.test.js -- edge values, typed arrays and batch sizes on both paths, and the
+  message path's worker text; each lane also on broken copies. Part of `npm test`.
 - test/browser.mjs -- `npm run browser`, by hand: Chromium and Firefox with the
   default factory. Needs LW_PLAYWRIGHT. Not Safari.
 - bench/gc-gate.mjs -- fast release retention gate (< 8 B/op retained). `npm run gate`.

@@ -27,6 +27,7 @@
 //       is caught in the real tier only, by TORTURE_BREAK=set-leak.
 //
 // TORTURE_BREAK=set-drop|set-reorder|set-leak|set-retain injects the matching break into the REAL tier.
+// Any other value is an error: no tier runs, exit 1.
 
 import { createWorkerSet, WORKER_STATE } from "../WorkerPool.js";
 import {
@@ -40,6 +41,7 @@ import { retainedPerOp, judgeRetained } from "./torture/retention.mjs";
 
 const log = (s) => process.stderr.write(s + "\n");
 const BREAK = process.env.TORTURE_BREAK || "";
+const BREAKS = ["set-drop", "set-reorder", "set-leak", "set-retain"];
 const CYCLES = 1024;
 const RES = Math.max(16, (CYCLES / 1000) | 0);
 const __leakSink = [];
@@ -358,14 +360,19 @@ const TIERS = [
 ];
 
 let failed = false;
-for (const tier of TIERS) {
-  try {
-    await tier.run();
-    log("  " + tier.name + " ok");
-  } catch (e) {
-    log("  " + tier.name + " FAIL: " + e.message);
-    failed = true;
-    break;
+if (BREAK !== "" && BREAKS.indexOf(BREAK) < 0) {
+  log("  unknown TORTURE_BREAK '" + BREAK + "'; known: " + BREAKS.join(", "));
+  failed = true;
+} else {
+  for (const tier of TIERS) {
+    try {
+      await tier.run();
+      log("  " + tier.name + " ok");
+    } catch (e) {
+      log("  " + tier.name + " FAIL: " + e.message);
+      failed = true;
+      break;
+    }
   }
 }
 

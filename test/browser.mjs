@@ -12,20 +12,23 @@
 // Exit codes
 //   0  every row held and every control failed for its reason
 //   1  anything else: also no Playwright, a browser that does not start, a hang, a control whose text is no longer in WorkerPool.js exactly once
-//   3  no failure, but a content process (or the whole browser) died under a page: no verdict. Never a pass, never tried again. 1 wins over 3.
+//   3  no failure, but a content process (or the whole browser) died under a page: no verdict. Never a pass, never tried again. 1 wins over 3, also
+//      when the page of a row has an error (uncaught, or on the console) that does not belong to the row and its process dies then
 //
 // Variables
 //   LW_PLAYWRIGHT   needed: the absolute path of a playwright-core index.mjs whose browsers are installed. Nothing is downloaded, nothing else is tried.
 //   LW_LITE_WORKER  another lite-worker file (default: the installed @zakkster/lite-worker)
 //   LW_POOL         another WorkerPool.js (default: ../WorkerPool.js)
-//   BROWSER_BREAK   crash: kills the content process under one row, to show exit code 3
+//   BROWSER_BREAK   crash: kills the content process under one row, in each browser, to show exit code 3
+//                   error-crash: the page of that row throws an uncaught error first, to show that exit code 1 wins
+//                   any other value is refused, exit code 1
 //
 // What it does not see: Safari / WebKit; a worker script that does not load for another reason than the CSP; a window on a screen or a hidden tab;
 // memory; speed; a browser with 1 or 2 cores; two threads that meet in a bad moment other than by chance (npm run torture:shared does that);
-// a pool made without `size`; in Chromium, dispose() of a pool while a worker is still starting is met only by chance, no row asserts it;
+// how far a worker has come in its start when dispose() ends it: the row "map(), then dispose() at once" tries three moments and knows no more;
 // in Firefox, dispose() of a pool while a worker is still starting and has a message waiting. Playwright's Firefox 153 can lose its content
-// process when such a worker is terminated, also with bare workers and no library. So there the pool rows first wait for all workers: started().
-// A set that is disposed at once is run in Firefox too.
+// process when such a worker is terminated, also with bare workers and no library. So that row runs in Chromium only, and in Firefox the other
+// pool rows first wait for all workers: started(). A set that is disposed at once is run in Firefox too.
 
 import http from "node:http";
 import { createHash } from "node:crypto";
@@ -34,9 +37,10 @@ import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Kept by hand, for each browser: a row or a control that drops out of the lists below is seen.
-const ROWS_DUE = { isolated: 10, plain: 10, csp: 1 };
-const CONTROLS_DUE = { isolated: 19, plain: 18, csp: 4 };
+const ROWS_DUE = { chromium: { isolated: 12, plain: 12, csp: 1 }, firefox: { isolated: 11, plain: 11, csp: 1 } };
+const CONTROLS_DUE = { chromium: { isolated: 23, plain: 22, csp: 4 }, firefox: { isolated: 20, plain: 19, csp: 4 } };
 
+const KINDS = ["isolated", "plain", "csp"];
 const BROWSERS = ["chromium", "firefox"];
 const PAGES_AT_ONCE = 4;       // in each browser
 const ROW_MS = 40000;          // one row; a guard against a hang, not a budget
@@ -103,10 +107,13 @@ function makeTools(kind, softMs, lib) {
       })));
     },
     // A pool with the default spawn. `shared`: which path it must take, by default the one of this kind of page.
+    // Without `size` it must make one Worker for each core that the browser tells of.
     pool(fn, options, shared = kind === "isolated") {
+      const size = options && options.size !== undefined ? options.size : navigator.hardwareConcurrency;
       const before = W.list.length, pool = lib.createWorkerPool(fn, options), want = shared ? "shared" : "transfer";
       t.check(pool.transport === want, "pool.transport is " + pool.transport + ", not " + want);
-      t.check(W.list.length - before === options.size, W.list.length - before + " Workers made for size " + options.size);
+      t.check(pool.size === size, "pool.size is " + pool.size + ", not " + size);
+      t.check(W.list.length - before === size, W.list.length - before + " Workers made for a pool of size " + size);
       overShared.set(pool, shared);
       return pool;
     },
@@ -233,6 +240,52 @@ async function disposeInAnEndlessItem(t) {
   t.check(!r.value.ok && /disposed mid-batch/.test(r.value.said), "dispose() in an endless item: map() must reject with its text: " + r.value.said);
 }
 
+async function disposeAtOnce(t) {
+  // Nobody waits for the workers, so dispose() meets them while they start. A reply comes in a task of its own: at once and one microtask later
+  // the batch cannot have ended. After a setTimeout 0 it may have, and then its results must be right.
+  const whens = [
+    ["at once", null],
+    ["one microtask later", () => Promise.resolve()],
+    ["a setTimeout 0 later", () => new Promise((next) => setTimeout(next, 0))]
+  ];
+  let first = 1, cut = 0, whole = 0;
+  for (let round = 0; round < 2; round++) for (const [size, n] of [[1, 1], [3, 2], [4, 5000]]) for (const [when, wait] of whens) {
+    const what = n + " items, " + size + " workers, dispose() " + when, items = Array.from({ length: n }, (_, i) => first + i);
+    first += n;
+    const pool = t.pool((x) => -x, { size });
+    let ended = false;
+    const batch = t.map(pool, items, what);
+    batch.then(() => { ended = true; });
+    if (wait) await wait();
+    const before = ended;
+    pool.dispose();
+    const r = (await t.end("the end of: " + what, batch)).value;
+    if (before && when === "a setTimeout 0 later") { whole++; t.same(r, items.map((x) => -x), what); }
+    else { cut++; t.check(!r.ok && /disposed mid-batch$/.test(r.said), what + ": map() must reject with its text: " + r.said); }
+    const next = await t.map(pool, [1], "map() after it");
+    t.check(!next.ok && /pool disposed$/.test(next.said), what + ": map() after it must reject: " + next.said);
+  }
+  t.note(cut + " batches cut by dispose(), " + whole + " ended before it");
+}
+
+async function madeWithoutSize(t) {
+  const cores = navigator.hardwareConcurrency, items = Array.from({ length: 10 * cores }, (_, i) => i + 3);
+  t.check(Number.isInteger(cores) && cores > 0, "navigator.hardwareConcurrency is " + cores + ", so this row proves nothing");
+  const pool = t.pool((x) => x * 2);
+  t.same(await t.map(pool, items, "a pool without size"), items.map((x) => x * 2), "a pool without size");
+  await t.started();
+  pool.dispose();
+  const before = t.workers.list.length, set = t.lib.createWorkerSet((x) => x * 3), made = t.workers.list.length - before;
+  t.check(set.size === cores, "set.size is " + set.size + ", not " + cores);
+  t.check(made === cores, made + " Workers made for a set of size " + cores);
+  t.check((await t.end("ready()", set.ready())).ok, "ready() must resolve");
+  // Two jobs for each worker, by its number.
+  const jobs = await t.end("the jobs of a set without size", Promise.all(items.slice(0, 2 * cores).map((x, i) => set.submit(i % cores, x))));
+  t.same(jobs, items.slice(0, 2 * cores).map((x) => x * 3), "a set without size");
+  set.dispose();
+  t.note(cores + " cores");
+}
+
 async function optionTransport(t) {
   const fn = (x) => x + 1, isolated = t.kind === "isolated";
   if (!isolated) {
@@ -344,14 +397,19 @@ async function workersForbidden(t) {
   }
 }
 
-// on: the kinds of page. noise: errors of the page or the console that belong to the row; any other one is a problem.
+// on: the kinds of page. browsers: where it runs, if not in all. noise: errors of the page or the console that belong to the row; any other one is
+// a problem.
 const BOTH = ["isolated", "plain"];
+const CHROMIUM = ["chromium"];
+const runsIn = (x, name) => (x.browsers || BROWSERS).includes(name);     // x: a row or a control
 const rows = [
   { name: "results by index", on: BOTH, run: resultsByIndex },
   { name: "an item throws", on: BOTH, run: anItemThrows },
   { name: "an uncaught error in the worker", on: BOTH, run: anUncaughtError, noise: /late death/ },
   { name: "dispose() in a live batch", on: BOTH, run: disposeInABatch },
   { name: "dispose() in an endless item", on: BOTH, run: disposeInAnEndlessItem },
+  { name: "map(), then dispose() at once", on: BOTH, browsers: CHROMIUM, run: disposeAtOnce },
+  { name: "made without size", on: BOTH, run: madeWithoutSize },
   { name: "option transport", on: BOTH, run: optionTransport },
   { name: "set: serves", on: BOTH, run: setServes },
   { name: "set: a job throws", on: BOTH, run: setJobThrows },
@@ -363,6 +421,7 @@ const rows = [
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // The controls. `from` must be in WorkerPool.js exactly once and becomes `to`; `page` serves another kind of page under the name of the first.
 // want: every problem of the row matches one of these, and each of these is matched. hang: the row must not end, `want` then names the step.
+// on, browsers: as for a row. A control does not take them from its row, it says them itself, and checkLists() compares.
 // They edit WorkerPool.js, never lite-worker, so that they hold on every lite-worker of the peer range.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -408,6 +467,19 @@ const controls = [
   { name: "terminate() of the default spawn does nothing", row: "dispose() in an endless item", on: BOTH, want: NOT_ENDED,
     from: "return function () { postHandlers.delete(fn); }; },\n    terminate: function () { handle.terminate(); },",
     to: "return function () { postHandlers.delete(fn); }; },\n    terminate: function () {}," },
+
+  { name: "dispose() forgets the live batch", row: "map(), then dispose() at once", on: BOTH, browsers: CHROMIUM, hang: true,
+    want: [/the end of: 1 items, 1 workers, dispose\(\) at once$/],
+    from: "reject(new Error(\"lite-worker-pool: pool disposed mid-batch\"));", to: "" },
+  { name: "dispose() ends the batch with another text", row: "map(), then dispose() at once", on: BOTH, browsers: CHROMIUM,
+    want: [/: map\(\) must reject with its text: lite-worker-pool: pool disposed, batch cut$/], from: "pool disposed mid-batch", to: "pool disposed, batch cut" },
+  { name: "terminate() of the default spawn does nothing", row: "map(), then dispose() at once", on: BOTH, browsers: CHROMIUM, want: NOT_ENDED,
+    from: "return function () { postHandlers.delete(fn); }; },\n    terminate: function () { handle.terminate(); },",
+    to: "return function () { postHandlers.delete(fn); }; },\n    terminate: function () {}," },
+
+  { name: "the default size is one too many", row: "made without size", on: BOTH,
+    want: [/^pool\.size is \d+, not \d+$/, /Workers made for a pool of size/, /^set\.size is \d+, not \d+$/, /Workers made for a set of size/],
+    from: "if (hc > 0) return hc;", to: "if (hc > 0) return hc + 1;" },
 
   { name: "\"shared\" looks at the counters too late", row: "option transport", on: ["plain"], want: [/must throw before it makes a worker: 2 made$/],
     from: "if (this._strict && this._h === null) throw noShare(why);", to: "" },
@@ -515,9 +587,10 @@ async function visit(b, origin, job) {
   const run = page.goto(url, { timeout: ROW_MS }).then(() => {
     // The page holds the promise of the row in __end. Else nothing holds the promise of a row that never ends, the browser may collect it, and
     // evaluate() then rejects: the hang would be reported as an error of the page, without the step it waits for.
+    // Under a page that is to be killed the end of the row does not count: only the death ends it.
     const ended = page.evaluate((a) => (globalThis.__end = import("/rows.js").then((m) => m.runInPage(...a))), [row.name, kind, control ? 3000 : 15000])
-      .then((state) => ({ end: "row", state }));
-    if (job.kill) job.kill(context, page);
+      .then((state) => (job.breakIt ? new Promise(() => {}) : { end: "row", state }));
+    if (job.breakIt) job.breakIt(KILL[b.name], context, page);
     return Promise.race([ended, after(limit, { end: "hang" })]);
   }).catch((e) => ({ end: "error", text: firstLine(e) }));
   let r = await Promise.race([run, death]);
@@ -538,10 +611,11 @@ async function visit(b, origin, job) {
     while (page.workers().length > 0 && Date.now() < end && !died) await after(20);
     if (page.workers().length > 0) result.problems.push(page.workers().length + " worker(s) still in the browser");
   }
-  result.problems.push(...outside.filter((x) => !(row.noise && row.noise.test(x))));
+  const errors = outside.filter((x) => !(row.noise && row.noise.test(x)));
+  result.problems.push(...errors);
   result.dead = died;
   // A row that has failed stays a failure when its process dies afterwards: a failure (exit 1) wins over no verdict (exit 3).
-  result.failed = !control && (r.end === "hang" || (r.end === "row" && r.state.problems.length > 0));
+  result.failed = !control && (r.end === "hang" || (r.end === "row" && r.state.problems.length > 0) || errors.length > 0);
   await close();
   return result;
 }
@@ -576,35 +650,51 @@ async function report(b, origin, job) {
   fail((r.hung ? "HANG " : "") + where + times(r.problems).map((x) => "\n       " + x).join(""));
 }
 
-// BROWSER_BREAK=crash: end the content process of one page, by the browser's own means. No process is looked up or signalled.
+// End the content process of a page, by the browser's own means. No process is looked up or signalled.
 const KILL = {
   chromium: (context, page) => { context.newCDPSession(page).then((s) => s.send("Page.crash")).catch(() => {}); },
   firefox: (context, page) => { page.goto("about:crashcontent").catch(() => {}); }
 };
 
+// The values of BROWSER_BREAK: what happens to the page of one row, in each browser.
+const BREAKS = {
+  "crash": (kill, context, page) => kill(context, page),
+  // visit() listens to the errors of the page before this does, so it has the error when the process dies.
+  "error-crash": (kill, context, page) => {
+    page.once("pageerror", () => kill(context, page));
+    page.evaluate(() => { setTimeout(() => { throw new Error("BROWSER_BREAK: an error before the crash"); }, 0); }).catch(() => {});
+  }
+};
+
 // One browser: all rows, then all controls, PAGES_AT_ONCE at a time.
 async function runBrowser(b, origin, spliced, breakIt) {
   const jobs = [];
-  for (const row of rows) for (const kind of row.on) jobs.push({ row, kind, pool: "/pool.js" });
-  if (breakIt) jobs.find((j) => j.row.run === disposeInABatch).kill = KILL[b.name];
+  for (const row of rows) if (runsIn(row, b.name)) for (const kind of row.on) jobs.push({ row, kind, pool: "/pool.js" });
+  if (breakIt) jobs.find((j) => j.row.run === disposeInABatch).breakIt = breakIt;
   controls.forEach((control, i) => {
     const row = rows.find((r) => r.name === control.row);
-    if (spliced[i]) for (const kind of control.on) jobs.push({ row, kind, control, pool: control.page ? "/pool.js" : "/pool-" + i + ".js" });
+    if (spliced[i] && runsIn(control, b.name)) for (const kind of control.on) jobs.push({ row, kind, control, pool: control.page ? "/pool.js" : "/pool-" + i + ".js" });
   });
   let next = 0;
   b.notStarted = () => jobs.length - next;
   await Promise.all(Array.from({ length: PAGES_AT_ONCE }, async () => { while (next < jobs.length && !late) await report(b, origin, jobs[next++]); }));
 }
 
-// The lists themselves: every row has a control on every kind of page it runs on, every control names a row that runs there.
+// The lists themselves: every row has a control on every kind of page and in every browser it runs on, every control names a row that runs there.
 function checkLists() {
   if (new Set(rows.map((r) => r.name)).size !== rows.length) fail("two rows have one name");
-  for (const row of rows) for (const kind of row.on) {
-    if (!controls.some((c) => c.row === row.name && c.on.includes(kind))) fail("no control for the row \"" + row.name + "\" on the kind " + kind);
+  for (const x of [...rows, ...controls]) {
+    const at = x.browsers || BROWSERS;
+    if (at.length === 0 || at.some((name) => !BROWSERS.includes(name))) fail("\"" + x.name + "\" names a browser that is not run: " + at);
   }
-  for (const c of controls) {
-    const row = rows.find((r) => r.name === c.row);
-    if (!row || c.on.some((kind) => !row.on.includes(kind))) fail("control \"" + c.name + "\" names no row that runs there: " + c.row);
+  for (const name of BROWSERS) for (const kind of KINDS) {
+    const runs = (x) => x.on.includes(kind) && runsIn(x, name);
+    for (const row of rows) {
+      if (runs(row) && !controls.some((c) => c.row === row.name && runs(c))) fail("no control for the row \"" + row.name + "\" on " + name + " " + kind);
+    }
+    for (const c of controls) {
+      if (runs(c) && !rows.some((row) => row.name === c.row && runs(row))) fail("control \"" + c.name + "\" names no row that runs on " + name + " " + kind + ": " + c.row);
+    }
   }
 }
 
@@ -614,7 +704,7 @@ async function main() {
   const { LW_PLAYWRIGHT: at, LW_LITE_WORKER, LW_POOL, BROWSER_BREAK } = process.env;
   if (!at) return fail("LW_PLAYWRIGHT is not set: it names the playwright-core index.mjs to use, as an absolute path");
   if (!isAbsolute(at)) return fail("LW_PLAYWRIGHT is not an absolute path: " + at);
-  if (BROWSER_BREAK !== undefined && BROWSER_BREAK !== "crash") return fail("BROWSER_BREAK can only be crash, not " + BROWSER_BREAK);
+  if (BROWSER_BREAK !== undefined && !Object.hasOwn(BREAKS, BROWSER_BREAK)) return fail("BROWSER_BREAK can only be " + Object.keys(BREAKS).join(" or ") + ", not " + BROWSER_BREAK);
   let playwright;
   try { playwright = await import(pathToFileURL(at).href); } catch (e) { return fail("LW_PLAYWRIGHT does not load: " + firstLine(e)); }
 
@@ -657,7 +747,7 @@ async function main() {
   console.log("node " + process.version + browsers.map((b) => ", " + b.name + " " + b.browser.version()).join(""));
   console.log("limits: a row " + ROW_MS / 1000 + " s, a control that must hang " + HANG_MS / 1000 + " s, the run " + RUN_MS / 1000 + " s\n");
 
-  const all = Promise.all(browsers.map((b) => runBrowser(b, origin, spliced, BROWSER_BREAK === "crash"))).then(() => "done");
+  const all = Promise.all(browsers.map((b) => runBrowser(b, origin, spliced, BREAKS[BROWSER_BREAK]))).then(() => "done");
   if (await Promise.race([all, after(RUN_MS, "late")]) === "late") {
     late = true;
     // Read now: the close of the browsers below ends the pages.
@@ -667,14 +757,14 @@ async function main() {
   }
 
   console.log("");
-  for (const b of browsers) for (const kind of Object.keys(ROWS_DUE)) {
-    const ran = b.count.rows[kind], held = b.count.controls[kind];
-    console.log(b.name + " " + kind + ": " + ran + " of " + ROWS_DUE[kind] + " rows ran, " + held + " of " + CONTROLS_DUE[kind] + " controls failed for their reason");
+  for (const b of browsers) for (const kind of KINDS) {
+    const ran = b.count.rows[kind], held = b.count.controls[kind], ranDue = ROWS_DUE[b.name][kind], heldDue = CONTROLS_DUE[b.name][kind];
+    console.log(b.name + " " + kind + ": " + ran + " of " + ranDue + " rows ran, " + held + " of " + heldDue + " controls failed for their reason");
     // With a dead process the counts cannot be right, and the run has no verdict anyway.
-    if (b.count.dead === 0 && ran !== ROWS_DUE[kind]) fail(b.name + " " + kind + ": " + ran + " rows ran, " + ROWS_DUE[kind] + " are due");
-    if (b.count.dead === 0 && held !== CONTROLS_DUE[kind]) fail(b.name + " " + kind + ": " + held + " controls held, " + CONTROLS_DUE[kind] + " are due");
+    if (b.count.dead === 0 && ran !== ranDue) fail(b.name + " " + kind + ": " + ran + " rows ran, " + ranDue + " are due");
+    if (b.count.dead === 0 && held !== heldDue) fail(b.name + " " + kind + ": " + held + " controls held, " + heldDue + " are due");
   }
-  if (BROWSER_BREAK === "crash" && dead === 0) fail("BROWSER_BREAK=crash: no content process died");
+  if (BROWSER_BREAK) for (const b of browsers) if (b.count.dead === 0) fail("BROWSER_BREAK=" + BROWSER_BREAK + ": no content process died in " + b.name);
 }
 
 try { await main(); } catch (e) { fail("the script itself: " + (e && e.stack || e)); }

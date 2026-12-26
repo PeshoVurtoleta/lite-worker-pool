@@ -433,10 +433,10 @@ A worker takes the next item as soon as it has finished one, so no worker sits i
 
 ## Testing
 
-**194 deterministic `node:test` cases, all pass** (Node 22.23.4, 24.22.1 and 26.8.2): 115 in `test/MapCounter.test.js` for the shared path of `map()`, 61 more for `map()`, 13 for `createWorkerSet`, 1 that compares the typings with the module's exports and 4 for test helpers. The torture suites add conservation, ordering and fail-closed errors over a real thread bridge, and retention in-process.
+**225 deterministic `node:test` cases, all pass** (Node 22.23.4, 24.22.1 and 26.8.2): 115 in `test/MapCounter.test.js` for the shared path of `map()`, 31 in `test/MapEdges.test.js` for edge values, typed arrays, batch sizes and the worker text of the message path, 61 more for `map()`, 13 for `createWorkerSet`, 1 that compares the typings with the module's exports and 4 for test helpers. The torture suites add conservation, ordering and fail-closed errors over a real thread bridge, and retention in-process.
 
 ```bash
-npm test                # 194 node:test cases, in-process
+npm test                # 225 node:test cases, in-process
 npm run torture         # map() over messages, real threads; retention over the loopback
 npm run torture:shared  # map() over shared memory, 4 real threads; retention in-process
 npm run torture:set     # createWorkerSet over real threads: conservation, isolation, FIFO, respawn; < 8 B/op retained over the loopback
@@ -475,9 +475,9 @@ The set-mode suite (`test/torture-set.mjs`) runs over real `node:worker_threads`
 
 `npm run browser` (`test/browser.mjs`) runs `map()` and the worker set with the DEFAULT factory, a Blob worker, in headless Chromium and Firefox. It is a local check run by hand before a release; it is not part of `npm test`, and no CI runs it. Set `LW_PLAYWRIGHT` to the absolute path of a `playwright-core` `index.mjs` whose browsers are installed; nothing is downloaded, and without it the run fails.
 
-It uses three kinds of page: cross-origin isolated (must run shared), not isolated (must run over messages), and one whose Content-Security-Policy forbids Blob workers (everything must end with an error). Each browser runs 21 rows, then 41 controls that must fail for a stated reason. The last run passed on Playwright's Chromium 151 and Firefox 153.0, with `@zakkster/lite-worker` 1.6.1 and with 1.4.0. Exit 0: all held. Exit 1: a failure. Exit 3: a browser content process died under a page, so there is no verdict.
+It uses three kinds of page: cross-origin isolated (must run shared), not isolated (must run over messages), and one whose Content-Security-Policy forbids Blob workers (everything must end with an error). Chromium runs 25 rows, then 49 controls that must fail for a stated reason; Firefox runs 23 and 43, without the row that disposes a pool while its workers are starting. The last run passed on Playwright's Chromium 151 and Firefox 153.0, with `@zakkster/lite-worker` 1.6.1 and with 1.4.0. Exit 0: all held. Exit 1: a failure. Exit 3: a browser content process died under a page, so there is no verdict.
 
-It does not see: Safari / WebKit (the script does not cover it; apart from the script, one run of a small probe on 2026-12-24, Safari 27.2 on macOS 27.2.1, passed on an isolated page and on a plain page); a worker script that does not load for another reason than that policy; a window on a screen or a hidden tab; memory; speed; a browser with 1 or 2 cores; two threads that meet in a bad moment other than by chance; a pool made without `size`; in Chromium, `dispose()` of a pool whose worker is still starting is met only by chance and no row asserts it.
+It does not see: Safari / WebKit (the script does not cover it; apart from the script, one run of a small probe on 2026-12-24, Safari 27.2 on macOS 27.2.1, passed on an isolated page and on a plain page); a worker script that does not load for another reason than that policy; a window on a screen or a hidden tab; memory; speed; a browser with 1 or 2 cores; two threads that meet in a bad moment other than by chance; how far a worker has come in its start when `dispose()` ends it (a row in Chromium calls it at once, one microtask later and after a `setTimeout` 0); in Firefox, `dispose()` of a pool whose worker is still starting.
 
 **An early `dispose()` of a pool in Firefox.** Playwright's build of Firefox 153.0 can lose the page's content process when workers are terminated early, also with bare workers and no library; `map()` of one item and then `dispose()` is enough. The same test page, run on 2026-12-23, lost no page in release Firefox 162.0.2 (288 page loads, 192 of them in the four cases that Playwright's build loses) and none in Firefox ESR 153.9.0 (240, 160 of them). That was on one Mac, without a window; other versions and systems were not tried.
 

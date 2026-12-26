@@ -30,7 +30,7 @@
 // to inject the matching break into the REAL tier so it exits nonzero -- the
 // failing-before half of a failing-before/passing-after control. TORTURE_BREAK=leak
 // pins every disposed pool so it can never finalize -> the T6 residual gate trips.
-// No output is a FAIL.
+// Any other value is an error: no tier runs, exit 1. No output is a FAIL.
 
 import { createWorkerPool } from "../WorkerPool.js";
 import {
@@ -45,6 +45,7 @@ import { retainedPerOp, judgeRetained } from "./torture/retention.mjs";
 
 const log = (s) => process.stderr.write(s + "\n");
 const BREAK = process.env.TORTURE_BREAK || "";
+const BREAKS = ["conservation", "ordering", "retention", "worker-error", "leak"];
 const CYCLES = 2048;
 const HOPS = { ops: 40000, warm: 2000 }; // the window of T6, and of its control T9(c)
 
@@ -394,14 +395,19 @@ const TIERS = [
 ];
 
 let failed = false;
-for (const tier of TIERS) {
-  try {
-    await tier.run();
-    log("  " + tier.name + " ok");
-  } catch (e) {
-    log("  " + tier.name + " FAIL: " + e.message + (e.op !== undefined ? " (op " + e.op + ")" : ""));
-    failed = true;
-    break;
+if (BREAK !== "" && BREAKS.indexOf(BREAK) < 0) {
+  log("  unknown TORTURE_BREAK '" + BREAK + "'; known: " + BREAKS.join(", "));
+  failed = true;
+} else {
+  for (const tier of TIERS) {
+    try {
+      await tier.run();
+      log("  " + tier.name + " ok");
+    } catch (e) {
+      log("  " + tier.name + " FAIL: " + e.message + (e.op !== undefined ? " (op " + e.op + ")" : ""));
+      failed = true;
+      break;
+    }
   }
 }
 

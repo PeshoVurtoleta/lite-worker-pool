@@ -5,6 +5,17 @@ All notable changes to `@zakkster/lite-worker-pool` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Tests
+
+- `test/MapEdges.test.js`, part of `npm test`: numeric edge values, every typed array kind and batch sizes around each
+  doubling of the shared memory from 64 to 1024 items, on both paths; and the worker text of the message path, equal to
+  that of 1.1.0.
+- `npm run browser`: a pool and a set made without `size`; in Chromium only, `dispose()` right after `map()`. An error of
+  a page now wins over the death of its process (exit 1, not 3).
+- `npm run torture` and `torture:set` refuse an unknown `TORTURE_BREAK`. Before, they ran without a break and passed.
+
 ## [1.2.0] - 2026-12-26
 
 `map()` can run over shared memory: the workers take item numbers from a counter and there is no message per item.
