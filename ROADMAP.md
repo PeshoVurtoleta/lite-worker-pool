@@ -1,8 +1,7 @@
 # lite-worker-pool roadmap
 
-Baseline: `main` is 1.1.1, with `createWorkerSet` service mode (from 1.1.0, `f53c98c`).
-The shared-memory path of `map()` (track S, row 1) is built and listed under
-[Unreleased] in CHANGELOG.md; it is not published.
+Baseline: `main` is 1.2.0, with `createWorkerSet` service mode (from 1.1.0, `f53c98c`)
+and the shared-memory path of `map()` (track S, row 1; from 1.2.0).
 Depends on `@zakkster/lite-worker` ^1.4.0.
 
 Positioning: zero-GC data-parallel fan-out over lite-worker. `map()` runs a
@@ -71,7 +70,7 @@ single-producer `mailbox()` shipped in lite-worker 1.5.0.
 Applying `../LiteWorker/RESEARCH.md` section 3 (pick the weakest structure
 that covers the topology):
 
-Status 2026-12-23: row 1 is built and not published, row 2 is PARKED (E12),
+Status 2026-12-26: row 1 is built and part of 1.2.0, row 2 is PARKED (E12),
 row 3 is not proposed.
 
 | Mode | Topology | Structure | Why not Vyukov MPMC here |
@@ -134,7 +133,7 @@ REPORTED tier:
 2. DONE: research on `createWorkerSet` over SPSC lanes. Result: PARKED (E12).
 3. DONE: research on how `map()` hands out items (S-D3): the ticket counter,
    two items in flight over messages, and chunks. Ruled: the counter only.
-4. DONE (not published): the ticket counter in `map()`, its ADR
+4. DONE (1.2.0): the ticket counter in `map()`, its ADR
    (research/map-counter.md), its gates and docs. The counter needs no
    `mailbox()`, so the peer range stays.
 

@@ -499,7 +499,6 @@ It does not see: Safari / WebKit (the script does not cover it; apart from the s
 Part of the **@zakkster** zero-GC stack:
 
 - [`lite-worker`](https://www.npmjs.com/package/@zakkster/lite-worker) -- zero-GC per-frame Web Worker channel with frameChannel + adoptCanvas (this package's peer dep)
-- [`lite-gc-profiler`](https://www.npmjs.com/package/@zakkster/lite-gc-profiler) -- GC budget instrument (torture peer)
 - [`lite-leak`](https://www.npmjs.com/package/@zakkster/lite-leak) -- retention / leak tracker (torture peer)
 - **`lite-worker-pool`** -- this package
 

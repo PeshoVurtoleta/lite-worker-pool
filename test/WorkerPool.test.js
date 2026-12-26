@@ -45,7 +45,7 @@ function syncSpawn(workerFn) {
 }
 
 test("VERSION is the three-place-synced string", () => {
-  assert.equal(VERSION, "1.1.1");
+  assert.equal(VERSION, "1.2.0");
 });
 
 // The names a .d.ts text promises as values, sorted. An export form it does not know throws.

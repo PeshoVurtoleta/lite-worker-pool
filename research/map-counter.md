@@ -2,7 +2,7 @@
 
 **Status:** DECIDED 2026-12-22 (maintainer: the counter only; used by default on isolated pages) and BUILT:
 `WorkerPool.js`, `test/MapCounter.test.js`, `test/torture-shared.mjs` (`npm run torture:shared`),
-`test/browser.mjs` (`npm run browser`). Not published: CHANGELOG.md lists it under [Unreleased].
+`test/browser.mjs` (`npm run browser`). Part of release 1.2.0.
 
 **Credit:** the vocabulary and the reference design are Dmitry Vyukov's
 [bounded MPMC queue](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue). His queue is NOT

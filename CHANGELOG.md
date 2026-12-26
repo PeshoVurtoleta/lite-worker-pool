@@ -5,7 +5,7 @@ All notable changes to `@zakkster/lite-worker-pool` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-26
 
 `map()` can run over shared memory: the workers take item numbers from a counter and there is no message per item.
 Under the default it is used where it can be, so read "Changed" before you upgrade a cross-origin isolated page.
@@ -19,8 +19,8 @@ NOT used here.
 - The option `transport: "auto" | "shared" | "transfer"` for `createWorkerPool`. `"auto"` (default) uses shared
   memory when `crossOriginIsolated` is not `false`, `SharedArrayBuffer` and `Atomics` exist, the counters could be
   allocated and every worker can run it; else messages. `"shared"` throws and names what is missing. `"transfer"`
-  is always messages. In a browser, shared memory needs `Cross-Origin-Opener-Policy: same-origin` and
-  `Cross-Origin-Embedder-Policy: require-corp`.
+  is always messages. In a browser, shared memory needs a cross-origin isolated page, for example with
+  `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
 - `pool.transport`, `"shared"` or `"transfer"`: what the pool was built with. A batch whose shared arrays cannot be
   allocated runs over messages under `"auto"` and rejects under `"shared"`; the pool stays usable.
 - For custom transports: `spec.body` (the worker body as source text), and on the returned worker `runsBody: true`,

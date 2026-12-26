@@ -47,7 +47,7 @@ queue is NOT used here.
 
 ## Core API
 
-- `VERSION: string` -- the package version constant (currently `"1.1.1"`), kept in
+- `VERSION: string` -- the package version constant (currently `"1.2.0"`), kept in
   three-place sync with package.json and CHANGELOG.md. Named export from WorkerPool.js.
 - `createWorkerPool(workerFn, opts?) -> Pool` (also the default export)
   - `workerFn(item) -> result` is `.toString()`-serialized into every worker. It
@@ -160,7 +160,8 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
 
 ## Files
 
-- WorkerPool.js -- single-file ESM source (exports `createWorkerPool`, `VERSION`, default export).
+- WorkerPool.js -- single-file ESM source (exports `createWorkerPool`, `createWorkerSet`,
+  `WORKER_STATE`, `VERSION`, default export).
 - WorkerPool.d.ts -- full strict TypeScript declarations.
 - test/torture.mjs -- the torture suite for the message path: T0 conservation (10k
   items over a real node:worker_threads bridge), T1 ordering (out-of-order

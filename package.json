@@ -1,6 +1,6 @@
 {
   "name": "@zakkster/lite-worker-pool",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Zero-GC data-parallel worker pool over @zakkster/lite-worker. Bind one worker body, map an array across every core with an index-ordered result, nothing allocating in the per-item dispatch loop. Zero dependencies, single file.",
   "type": "module",
   "main": "./WorkerPool.js",
@@ -76,7 +76,6 @@
     "@zakkster/lite-worker": "^1.4.0"
   },
   "devDependencies": {
-    "@zakkster/lite-gc-profiler": "^1.11.0",
     "@zakkster/lite-leak": "^1.8.1"
   }
 }
