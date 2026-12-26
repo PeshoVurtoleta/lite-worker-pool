@@ -14,7 +14,7 @@
 //   T3 worker-error -- a transform that throws on one item makes map() REJECT
 //      (bounded, no hang) over the real bridge; the item is never silently lost.
 //   T6 retention    -- measureOps over >=10k synchronous dispatch hops shows
-//      < 8 B/op and 0 majors/kOp; scratch byteLength unchanged; and a
+//      < 8 B/op retained; scratch byteLength unchanged; and a
 //      FINALIZATION residual (lite-leak tracker.size() read after a HARD settle,
 //      the pools tracked but never untracked) stays <= RES over many pool
 //      create/dispose cycles -- a disposed pool that leaked is not collected.
@@ -72,7 +72,6 @@ const f = (x) => x * 3 + 1;
 
 const metrics = {
   leakSize: 0, findings: 0, warnings: 0,
-  gcMajor: 0, gcMinor: 0, gcMaxMs: 0,
   bytesPerOp: 0,
 };
 
@@ -229,6 +228,7 @@ async function t6() {
   // The results array is allocated once by map() BEFORE the measured window, so
   // only the per-hop transient (a view over the returned buffer) can show up, and
   // that is collected -- a retained per-op allocation would break the 8 B gate.
+  // Collections are not counted: the window is synchronous, GC entries come later.
   const OPS = 10000;
   const WARM = 2000;
   const NN = OPS + WARM + 64;
@@ -239,21 +239,18 @@ async function t6() {
   pool.map(items).catch(() => {}); // disposed below before it can finish; swallow the reject
   const op = () => { drv.step(); };
   const r = measureOps(op, { ops: OPS, warmup: WARM, stabilize: true });
-  const rep = checkOps(r, { maxBytesPerOp: 8, maxMajorsPerKOp: 0 });
+  const rep = checkOps(r, { maxBytesPerOp: 8 });
   const scratchBytes = drv.lastBuf ? drv.lastBuf.byteLength : -1;
   pool.dispose();
 
   metrics.bytesPerOp = r.bytesPerOp === null ? 0 : r.bytesPerOp;
-  metrics.gcMajor = r.summary.gc.major;
-  metrics.gcMinor = r.summary.gc.minor;
-  metrics.gcMaxMs = r.summary.gc.maxMs;
 
   if (rep.verdict !== "pass") {
     throw fail("T6: retention gate " + rep.verdict + " (bytesPerOp=" +
       (r.bytesPerOp === null ? "n/a" : r.bytesPerOp.toFixed(2)) + ")");
   }
   if (scratchBytes !== 16) throw fail("T6: scratch byteLength drifted to " + scratchBytes + " != 16");
-  log("    T6: " + (r.bytesPerOp === null ? "n/a" : r.bytesPerOp.toFixed(2)) + " B/op over " + OPS + " dispatch hops, scratch " + scratchBytes + " B, major=" + r.summary.gc.major);
+  log("    T6: " + (r.bytesPerOp === null ? "n/a" : r.bytesPerOp.toFixed(2)) + " B/op over " + OPS + " dispatch hops, scratch " + scratchBytes + " B");
 
   // Retention across many pool build/tear-down cycles is proven by FINALIZATION,
   // not a counter trick. Each cycle tracks the REAL disposed pool with a shared
@@ -340,7 +337,7 @@ async function t9() {
     for (let i = 0; i < NN; i++) items[i] = i;
     pool.map(items).catch(() => {});
     const r = measureOps(() => { drv.step(); }, { ops: OPS, warmup: WARM, stabilize: true });
-    const rep = checkOps(r, { maxBytesPerOp: 8, maxMajorsPerKOp: 0 });
+    const rep = checkOps(r, { maxBytesPerOp: 8 });
     pool.dispose();
     if (rep.verdict === "pass") throw fail("T9(c): reallocating-scratch dispatch passed the retention gate -- decorative");
   }
@@ -393,9 +390,7 @@ for (const tier of TIERS) {
 log(
   "GATE leak=size " + metrics.leakSize + "/" + RES + " findings=" + metrics.findings +
   " warnings=" + metrics.warnings +
-  " | gc major=" + metrics.gcMajor + " minor=" + metrics.gcMinor +
-  " maxMs=" + metrics.gcMaxMs.toFixed(2) +
-  " | alloc=" + metrics.bytesPerOp.toFixed(2) + " B/op"
+  " | gc not measured (see T6) | alloc=" + metrics.bytesPerOp.toFixed(2) + " B/op"
 );
 
 if (failed) {

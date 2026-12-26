@@ -612,6 +612,48 @@ async function laneNoGrowth(create, extra) {
   return { first, big, kept, next, go: d.go, bigRaw: rawBefore, nextRaw: d.raw - rawBefore };
 }
 
+// C-12: 100 items with no memory, then 100 others with memory. If the pool took the
+// refused room for its own, this batch would run past the end of the old arrays.
+async function memoryBack(create, extra, hasRoom) {
+  const { pool, d } = mk(create, extra);
+  let first = "none";
+  if (hasRoom) {
+    const a = pool.map(seq(2));            // makes room for 64
+    d.drain();
+    first = grade(await settle(a), tripled(seq(2)));
+  }
+  const b = mapRefused(pool, seq(100));
+  d.drain();
+  const refused = grade(await settle(b), tripled(seq(100)));
+  const rawBefore = d.raw;
+  const c = pool.map(seq(100, 7));
+  d.drain();
+  const after = grade(await settle(c), tripled(seq(100, 7)));
+  pool.dispose();
+  return { first, refused, after, go: d.go, refusedRaw: rawBefore, afterRaw: d.raw - rawBefore };
+}
+
+const laneRoomAfterRefusal = (create, extra) => memoryBack(create, extra, true);
+const laneFirstRoomRefused = (create, extra) => memoryBack(create, extra, false);
+
+// C-14: the array a batch resolved with is the caller's: no later batch of the same
+// length changes it. Three batches under each option, all looked at after the last one.
+async function laneResultsAreOwn(create, extra) {
+  const out = {};
+  for (const transport of ["auto", "shared", "transfer"]) {
+    const { pool, d } = mk(create, extra, {}, { transport });
+    const got = [];
+    for (const from of [0, 100, 200]) {
+      const p = pool.map(seq(5, from));
+      d.drain();
+      got.push(await settle(p));
+    }
+    pool.dispose();
+    out[transport] = got.map((o, k) => grade(o, tripled(seq(5, 100 * k)))).join(", ") + " go " + d.go + " raw " + d.raw;
+  }
+  return out;
+}
+
 // C-1: an empty batch in each transport: nothing is sent, the pool stays free.
 async function laneEmpty(create, extra) {
   const out = {};
@@ -1331,8 +1373,8 @@ const LANES = [
   },
   {
     row: "S4: a thrown value without a text is reported", lane: laneNoText,
-    right: { outcome: "rejected: the thrown value has no text", swallowed: 0, go: 2, raw: 0 },
-    body: [["try { m = String((e && e.message) || e); } catch (x) { m = 'the thrown value has no text'; }",
+    right: { outcome: "rejected: lite-worker-pool: the thrown value has no text", swallowed: 0, go: 2, raw: 0 },
+    body: [["try { m = String((e && e.message) || e); } catch (x) { m = 'lite-worker-pool: the thrown value has no text'; }",
       "m = (e && e.message) || String(e);"]],
     shows: { outcome: "pending", swallowed: 1 },
   },
@@ -1369,6 +1411,29 @@ const LANES = [
     right: { first: "right", big: "right", kept: true, next: "right", go: 4, bigRaw: 100, nextRaw: 0 },
     mod: [["if (cap === n) return false;", "if (cap === n) { this._a = null; this._cap = 0; return false; }"]],
     shows: { kept: false },
+  },
+  {
+    row: "C-12: refused growth leaves the old room (not a table row)", lane: laneRoomAfterRefusal,
+    right: { first: "right", refused: "right", after: "right", go: 4, refusedRaw: 100, afterRaw: 0 },
+    mod: [["let cap = Math.max(n, 2 * this._cap, MIN_CAPACITY);",
+      "let cap = Math.max(n, 2 * this._cap, MIN_CAPACITY); this._cap = this._a ? cap : 0;"]],
+    shows: { first: "right", refused: "right", after: "36 of 100 wrong" },
+  },
+  {
+    row: "C-12: room refused at first use is no room (not a table row)", lane: laneFirstRoomRefused,
+    right: { first: "none", refused: "right", after: "right", go: 2, refusedRaw: 100, afterRaw: 0 },
+    mod: [["if (cap === n) return false;", "if (cap === n) { this._cap = n; return false; }"]],
+    shows: { refused: "right", after: "rejected: Cannot set properties of null (setting '0')" },
+  },
+  {
+    row: "C-14: a later batch leaves an earlier result alone (not a table row)", lane: laneResultsAreOwn,
+    right: { auto: "right, right, right go 6 raw 0", shared: "right, right, right go 6 raw 0", transfer: "right, right, right go 0 raw 15" },
+    mod: [["results = new Array(n);",
+      "results = this._last && this._last.length === n ? this._last : (this._last = new Array(n));"]],
+    shows: {
+      shared: "5 of 5 wrong at 0, 1, 2, 3, 4, 5 of 5 wrong at 0, 1, 2, 3, 4, right go 6 raw 0",
+      transfer: "5 of 5 wrong at 0, 1, 2, 3, 4, 5 of 5 wrong at 0, 1, 2, 3, 4, right go 0 raw 15",
+    },
   },
   {
     row: "C-1: map([]) in every transport (not a table row)", lane: laneEmpty,
@@ -1554,7 +1619,7 @@ const LANES = [
     right: {
       run: "shared right,right go 4 raw 0 terminated 2",
       error: "rejected: bad 1 | next poisoned true raw 0",
-      textless: "rejected: the thrown value has no text | next poisoned true raw 0",
+      textless: "rejected: lite-worker-pool: the thrown value has no text | next poisoned true raw 0",
       handler: "rejected: broken load raw 0",
       crash: "rejected: boom crash terminated 2",
     },

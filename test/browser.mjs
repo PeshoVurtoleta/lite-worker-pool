@@ -471,6 +471,7 @@ function judge(c, r) {
 let failures = 0, dead = 0;
 let late = false;              // the run did not end in RUN_MS: no page is reported after that
 function fail(text) { failures++; console.log("FAIL " + text); }
+const running = new Set();     // the jobs that report() has started and visit() has not ended, by the name it prints
 
 const after = (ms, value) => new Promise((done) => setTimeout(done, ms, value));
 const firstLine = (e) => String(e && e.message || e).split("\n")[0].slice(0, 300);
@@ -556,8 +557,10 @@ function times(list) {
 async function report(b, origin, job) {
   const { row, kind, control } = job, where = b.name + " " + kind + " " + (control ? "control \"" + control.name + "\" (" + row.name + ")" : row.name);
   let r;
+  running.add(where);
   try { r = await visit(b, origin, job); }
   catch (e) { r = { problems: ["the page did not open: " + firstLine(e)], notes: [], checks: 0, hung: false, dead: !b.browser.isConnected() }; }
+  finally { running.delete(where); }
   // The run is over time: the browsers are being closed, and a page cut by that is not a content process that died.
   if (late) return;
   if (r.failed && r.dead) fail(where + ", before its process died" + times(r.problems).map((x) => "\n       " + x).join(""));
@@ -589,6 +592,7 @@ async function runBrowser(b, origin, spliced, breakIt) {
     if (spliced[i]) for (const kind of control.on) jobs.push({ row, kind, control, pool: control.page ? "/pool.js" : "/pool-" + i + ".js" });
   });
   let next = 0;
+  b.notStarted = () => jobs.length - next;
   await Promise.all(Array.from({ length: PAGES_AT_ONCE }, async () => { while (next < jobs.length && !late) await report(b, origin, jobs[next++]); }));
 }
 
@@ -656,7 +660,10 @@ async function main() {
   const all = Promise.all(browsers.map((b) => runBrowser(b, origin, spliced, BROWSER_BREAK === "crash"))).then(() => "done");
   if (await Promise.race([all, after(RUN_MS, "late")]) === "late") {
     late = true;
-    fail("the run did not end in " + RUN_MS / 1000 + " s; the counts below say what is missing");
+    // Read now: the close of the browsers below ends the pages.
+    const still = running.size === 0 ? ["no page was running"] : [...running].map((x) => "still running: " + x);
+    fail("the run did not end in " + RUN_MS / 1000 + " s; the counts below say what is missing" +
+      still.map((x) => "\n       " + x).join("") + "\n       jobs not started: " + browsers.map((b) => b.name + " " + b.notStarted()).join(", "));
   }
 
   console.log("");

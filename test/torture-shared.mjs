@@ -29,7 +29,8 @@
 //   S4 silent death -- one item ends its thread: map() rejects, the pool is poisoned.
 //      Cannot see: a browser, where a dead worker may tell nobody.
 //   S5 dispose      -- out of an item that never ends: map() rejects, 4 threads exit.
-//   S6 memory       -- in-process, bytes retained per batch of 64. See the note there.
+//   S6 memory       -- in-process, bytes retained per batch of 64: more than -8, less than 8.
+//      See the note there.
 //   S7 residual     -- 2048 pools, one batch each, disposed: they are collected.
 //      S6 and S7 cannot see: memory held by a real thread, or by the message port.
 //   S9 controls     -- each gate above, deliberately broken, MUST be caught, by its own
@@ -46,7 +47,6 @@
 // Any other value is an error, exit 1. No output is a FAIL.
 
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { measureOps, checkOps } from "@zakkster/lite-gc-profiler";
 import { createWorkerPool } from "../WorkerPool.js";
 import { sharedThreadSpawn, makeResidualTracker, NOOP_CLEANUP } from "./torture/harness.mjs";
 import { sharedLoopback, spliceText } from "./torture/shared-loopback.mjs";
@@ -63,7 +63,7 @@ const STOP_MS = 10000;          // limit for the threads to exit
 const CONTROL_MS = 3000;        // the same limit in S9, where a hang is the expected result
 const CYCLES = 2048;
 const RES = Math.max(16, (CYCLES / 1000) | 0);   // residual ceiling, as in torture.mjs
-const MAX_BYTES = 8;            // retained per batch
+const MAX_BYTES = 8;            // retained per batch, and the limit downwards too (see S6)
 
 const metrics = { leakSize: "n/a", findings: "n/a", warnings: "n/a", bytesPerBatch: "n/a" };
 let threadsLeft = 0;
@@ -428,14 +428,32 @@ async function s5(o) {
 // What it covers: everything the pool itself does for a shared batch (the copy, the start
 // messages, the tickets, the end, the results array, the Promise), over the real worker
 // text on real shared arrays, with 2 workers on this thread. The number is bytes RETAINED
-// per batch: measureOps collects twice before each reading. The results array and the
-// Promise are made for each batch and are garbage afterwards; that is not a fault.
+// per batch: the used heap after the window minus before it, each read after two forced
+// collections. The results array and the Promise are made for each batch and are garbage
+// afterwards; that is not a fault.
+//
+// Why the limit has two sides: that heap is not still. In a process that keeps nothing it
+// moves by up to about 27 KB either way per 10,000 batches on Node 24 and 26. So a small
+// loss is a reading of "nothing kept". A loss of the limit or more is no reading: it could
+// hide what the batches kept.
 //
 // What it does not cover: the threads and their message ports, and garbage collections.
-// measureOps is synchronous, and GC entries are delivered asynchronously, so its count of
-// major collections is 0 whatever happened. A rule on it would pass or be inconclusive
-// without having looked. So nothing is claimed or asserted about majors here.
+// The window is synchronous, and GC entries are delivered asynchronously, so none could be
+// seen in it. So nothing is claimed or asserted about majors here.
 // ---------------------------------------------------------------------------
+function settledHeap() {
+  globalThis.gc();
+  globalThis.gc();
+  return process.memoryUsage().heapUsed;
+}
+
+// The verdict on that number. NaN is no reading.
+function judgeRetained(bytes) {
+  const text = bytes.toFixed(2) + " bytes retained per batch, ";
+  if (!(bytes > -MAX_BYTES)) throw fail("S6: no reading, " + text + "> -" + MAX_BYTES + " needed: such a loss could hide what the batches kept");
+  if (!(bytes < MAX_BYTES)) throw fail("S6: retention gate fail, " + text + "< " + MAX_BYTES + " needed");
+}
+
 async function s6(o) {
   const N = 64;
   const OPS = o.ops || 40000;
@@ -453,10 +471,11 @@ async function s6(o) {
       // No handler on a batch that ended: its microtask would wait for the end of the window.
       if (pool._busy || pool._poison) { stuck++; p.catch(() => {}); }
     };
-    const r = measureOps(op, { ops: OPS, warmup: WARM, stabilize: true });
-    const rep = checkOps(r, { maxBytesPerOp: MAX_BYTES });
-    const bytes = r.bytesPerOp === null ? "n/a" : r.bytesPerOp.toFixed(2);
-    if (!o.quiet) metrics.bytesPerBatch = bytes;
+    for (let i = 0; i < WARM; i++) op();
+    const before = settledHeap();
+    for (let i = 0; i < OPS; i++) op();
+    const bytes = (settledHeap() - before) / OPS;
+    if (!o.quiet) metrics.bytesPerBatch = bytes.toFixed(2);
 
     // Did the window measure shared batches that ended? Two starts for each, no raw send.
     if (stuck !== 0) throw fail("S6: " + stuck + " batches did not end well");
@@ -467,11 +486,8 @@ async function s6(o) {
     loop.drain();
     checkResults("S6: the batch after the window", await mustResolve("S6: the batch after the window", p, BATCH_MS), last);
 
-    if (rep.verdict !== "pass" || !(r.bytesPerOp < MAX_BYTES)) {
-      throw fail("S6: retention gate " + rep.verdict + ", " + bytes + " bytes retained per batch, < " + MAX_BYTES + " needed" +
-        (r.bracketInverted ? " (the heap shrank inside the window: nothing was measured)" : ""));
-    }
-    log("    S6: " + bytes + " B/batch retained over " + OPS + " shared batches of " + N);
+    judgeRetained(bytes);
+    log("    S6: " + bytes.toFixed(2) + " B/batch retained over " + OPS + " shared batches of " + N);
   } finally {
     pool.dispose();
   }
@@ -511,7 +527,8 @@ async function s7(o) {
 
 // ---------------------------------------------------------------------------
 // S9 -- controls. Each gate runs again on something broken, and must fail with the message
-// of that break. A gate that passes, or fails for another reason, is decorative.
+// of that break. A gate that passes, or fails for another reason, is decorative. The limits
+// of S6 are checked on numbers as well: a heap cannot be told to shrink.
 // ---------------------------------------------------------------------------
 async function caught(name, message, run) {
   let e = null;
@@ -562,7 +579,15 @@ async function s9() {
     limit, wrap: (t) => ({ ...t, terminate: () => {} }),
   }));
 
-  await caught("results that stay pinned", /^S6: retention gate fail/, () => s6({ ops: 4000, warm: 1000, pin: true, quiet: true }));
+  await caught("results that stay pinned", /^S6: retention gate fail, 6\d\d\.\d\d bytes/, () => s6({ ops: 4000, warm: 1000, pin: true, quiet: true }));
+
+  // The judgement of S6 on numbers written here: both limits fail, just inside them passes.
+  await caught("a heap that lost the limit", /^S6: no reading, -8\.00 bytes/, () => judgeRetained(-8));
+  await caught("a retention that is not a number", /^S6: no reading, NaN bytes/, () => judgeRetained(NaN));
+  await caught("a retention of the limit", /^S6: retention gate fail, 8\.00 bytes/, () => judgeRetained(8));
+  for (const bytes of [-7.99, 7.99]) {
+    try { judgeRetained(bytes); } catch (e) { throw fail("S9 " + bytes + " bytes per batch must pass: " + e.message); }
+  }
 
   await caught("disposed pools that stay pinned", /^S7: residual \d+ of 64 disposed pools/, () => s7({ cycles: 64, pin: true, quiet: true }));
 }

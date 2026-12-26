@@ -103,14 +103,20 @@ export interface PoolStats {
   size: number;
   /** Items not yet assigned to a worker (0 when idle). */
   queued: number;
-  /** Items being computed. After a throw in a shared batch, an upper bound until the batch rejects. */
+  /**
+   * Items taken and not yet counted as done. In a shared batch it is an upper bound of the items
+   * being computed: it can be larger than `size` for a moment, and after a throw until the batch
+   * rejects. Once its items are copied and until it settles, `queued + active + done` is the length
+   * of the batch. After a batch over messages rejects, `active` keeps its last value, also after
+   * dispose().
+   */
   active: number;
   /** Items finished in the current/last batch. */
   done: number;
 }
 
 /** A data-parallel worker pool. Create with {@link createWorkerPool}. */
-export declare class Pool {
+declare class Pool {
   private constructor();
 
   /** Number of workers. */
@@ -145,7 +151,8 @@ export declare class Pool {
    * Promise per batch (cold); the loop that feeds items to workers allocates
    * nothing. Over shared memory the copy goes into arrays the pool keeps between
    * batches: 16 bytes per item of capacity, grown when a batch needs more,
-   * released by {@link Pool.dispose}.
+   * released by {@link Pool.dispose}. After the capacity grows, a worker can keep
+   * the earlier arrays until its engine next collects garbage.
    *
    * Over shared memory a worker does not return to its event loop inside a batch:
    * a timer or promise callback the transform started waits until that worker runs
@@ -239,7 +246,7 @@ export interface WorkerSetWorkerStats {
 }
 
 /** A service-shaped worker set. Create with {@link createWorkerSet}. */
-export declare class WorkerSet {
+declare class WorkerSet {
   private constructor();
   readonly size: number;
   readonly slots: number;
@@ -294,3 +301,6 @@ export declare function createWorkerSet(
 ): WorkerSet;
 
 export default createWorkerPool;
+
+// Types only: the module exports no class.
+export type { Pool, WorkerSet };

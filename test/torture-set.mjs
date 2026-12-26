@@ -18,7 +18,7 @@
 //   TS3 hung worker -- busySince(i) exposes a job stuck in the thread; kill(i) fails it, respawn(i)
 //       serves again (the supervisor's recipe).
 //   TS4 control values -- reach the real thread's transform as `ctl`, and survive respawn.
-//   TS5 gc + retention -- the set's own post/onSettle hop allocates < 8 B/op over the loopback
+//   TS5 retention -- the set's own post/onSettle hop allocates < 8 B/op over the loopback
 //       (measureOps); 1000 respawn cycles and CYCLES create/dispose cycles leave a finalization
 //       residual <= RES (the T6 pattern).
 //   TS9 controls -- each gate, deliberately broken, MUST be caught: a dropped reply (TS0 sees failures
@@ -46,7 +46,7 @@ const __leakSink = [];
 const fs = (x, ctl) => (ctl.length > 0 ? x * ctl[0] : x * 3 + 1);
 const expect = (x) => x * 3 + 1;
 
-const metrics = { bytesPerOp: 0, gcMajor: 0, leakSize: 0, findings: 0, jobs: 0 };
+const metrics = { bytesPerOp: 0, leakSize: 0, findings: 0, jobs: 0 };
 
 function fail(msg) { return new Error(msg); }
 
@@ -258,9 +258,8 @@ async function ts5() {
   await set.ready();
   const op = () => { set.post(0, 5, 1); drv.step(); };
   const r = measureOps(op, { ops: 10000, warmup: 2000, stabilize: true });
-  const rep = checkOps(r, { maxBytesPerOp: 8, maxMajorsPerKOp: 0 });
+  const rep = checkOps(r, { maxBytesPerOp: 8 });
   metrics.bytesPerOp = r.bytesPerOp === null ? 0 : r.bytesPerOp;
-  metrics.gcMajor = r.summary.gc.major;
   if (rep.verdict !== "pass") throw fail("TS5: post/onSettle hop " + rep.verdict + " (" + metrics.bytesPerOp.toFixed(2) + " B/op)");
   if (sink !== 16 * 12000) throw fail("TS5: hop results wrong (" + sink + ")");
   for (let k = 0; k < 1000; k++) {
@@ -288,7 +287,7 @@ async function ts5() {
   metrics.findings = findings.length;
   if (live > RES) throw fail("TS5: finalization residual size()=" + live + " > " + RES + " -- a disposed set outlived dispose()");
   if (findings.length) throw fail("TS5: " + findings.length + " leak findings (warnings " + warns.length + ")");
-  log("    TS5: post/onSettle hop " + metrics.bytesPerOp.toFixed(2) + " B/op (major " + metrics.gcMajor + "); 1000 respawns; " +
+  log("    TS5: post/onSettle hop " + metrics.bytesPerOp.toFixed(2) + " B/op; 1000 respawns; " +
     CYCLES + " create/dispose cycles, residual " + live + "/" + RES);
 }
 
@@ -327,7 +326,7 @@ for (const tier of TIERS) {
   }
 }
 
-log("GATE set jobs=" + metrics.jobs + " | alloc=" + metrics.bytesPerOp.toFixed(2) + " B/op gc major=" + metrics.gcMajor +
+log("GATE set jobs=" + metrics.jobs + " | alloc=" + metrics.bytesPerOp.toFixed(2) + " B/op" +
   " | leak=size " + metrics.leakSize + "/" + RES + " findings=" + metrics.findings);
 
 if (failed) {

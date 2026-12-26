@@ -87,7 +87,7 @@ const GO_BODY =
   "    try { r[i] = __fn(a[i]); }\n" +
   "    catch (e) {\n" +
   "      Atomics.store(h, 0, end);\n" +
-  "      try { m = String((e && e.message) || e); } catch (x) { m = 'the thrown value has no text'; }\n" +
+  "      try { m = String((e && e.message) || e); } catch (x) { m = 'lite-worker-pool: the thrown value has no text'; }\n" +
   "      ctx.post('lwp:err', { message: m, index: i });\n" +
   "      return;\n" +
   "    }\n" +

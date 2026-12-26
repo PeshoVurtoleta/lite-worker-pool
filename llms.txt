@@ -37,7 +37,8 @@ Two paths, chosen once per pool (`pool.transport`):
 `map()` allocates the results array and one Promise per batch. Over messages it also
 allocates a copy of the items (8 bytes each); over shared memory the items and
 results live in arrays that the pool keeps (16 bytes per item of room) and grows only
-when a batch needs more.
+when a batch needs more. After the room grows, a worker can keep the earlier arrays
+until its engine next collects garbage; `dispose()` frees all of it.
 
 The counter is a plain atomic ticket counter. The vocabulary and the reference design
 are Dmitry Vyukov's bounded MPMC queue
@@ -106,9 +107,12 @@ queue is NOT used here.
     callback the transform started waits until that worker runs out of items.
   - `transport` -- `"shared" | "transfer"`, what the pool was built with.
   - `stats() -> { size, queued, active, done }` -- cold progress snapshot. `queued`
-    is items not yet taken (0 when idle), `active` is items being computed (after a
-    throw in a shared batch an upper bound until the batch rejects; after a message batch
-    rejects it keeps its last value), `done` is items finished in the current/last batch.
+    is items not yet taken (0 when idle), `active` is items taken and not yet counted
+    as done, `done` is items finished in the current/last batch. In a shared batch
+    `active` is an upper bound of the items being computed: it can be larger than
+    `size` for a moment, and after a throw until the batch rejects. Once its items are
+    copied and until it settles, `queued + active + done` is the length of the batch.
+    After a message batch rejects, `active` keeps its last value, also after `dispose()`.
   - `size` -- the resolved worker count.
   - `dispose()` -- idempotent full teardown: terminate every worker, drop handlers and
     the shared memory, reject an in-flight batch. A second call is a no-op and never

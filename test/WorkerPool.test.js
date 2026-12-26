@@ -7,6 +7,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import * as api from "../WorkerPool.js";
 import { createWorkerPool, VERSION } from "../WorkerPool.js";
 import { syncLoopbackSpawn } from "./torture/harness.mjs";
 
@@ -44,6 +46,45 @@ function syncSpawn(workerFn) {
 
 test("VERSION is the three-place-synced string", () => {
   assert.equal(VERSION, "1.1.1");
+});
+
+// The names a .d.ts text promises as values, sorted. An export form it does not know throws.
+function valueExports(text) {
+  const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const names = new Set();
+  if ((code.match(/\bexport\b/g) || []).length !== (code.match(/^[ \t]*export\b/gm) || []).length) throw new Error("an export that does not start its line");
+  for (const m of code.matchAll(/^[ \t]*export\b[^{;=(]*(?:\{[^}]*\})?/gm)) {
+    const s = m[0].trim();
+    const value = /^export (?:declare )?(?:abstract class|const enum|class|function|const|let|var|enum) ([\w$]+)/.exec(s);
+    const list = /^export \{([^}]*)\}$/.exec(s);
+    if (/^export (?:declare )?(?:const|let|var) [^{;=(]*,/.test(s)) throw new Error("more than one name in one export: " + s);
+    if (value) names.add(value[1]);
+    else if (/^export default\b/.test(s)) names.add("default");
+    else if (list) {
+      for (const part of list[1].split(",")) {
+        const item = part.trim();
+        if (item !== "" && !/^type\s/.test(item)) names.add(item.split(/\s+as\s+/).pop());
+      }
+    } else if (!/^export (?:declare )?(?:type|interface)\b/.test(s)) throw new Error("unknown export form: " + s);
+  }
+  return [...names].sort();
+}
+
+test("the typings promise exactly the values the module exports", () => {
+  const promised = valueExports(readFileSync(new URL("../WorkerPool.d.ts", import.meta.url), "utf8"));
+  assert.ok(promised.length > 0, "no value export found in WorkerPool.d.ts");
+  assert.deepEqual(promised, Object.keys(api).sort());
+});
+
+test("valueExports: finds values, leaves types out", () => {
+  assert.deepEqual(valueExports("export declare class A {\n  x(): void;\n}"), ["A"]);
+  assert.deepEqual(valueExports("export declare abstract class B {}\nexport declare function f(x: { y: 1 }): B;"), ["B", "f"]);
+  assert.deepEqual(valueExports("declare class X {}\nexport type { X };\nexport type T = 1;\nexport interface I { a: 1 }"), []);
+  assert.deepEqual(valueExports("export { a, b as c, type D };\nexport default a;"), ["a", "c", "default"]);
+  assert.deepEqual(valueExports("/** export declare class No */\n// export declare class No"), []);
+  assert.throws(() => valueExports("export * from \"./other.js\";"), /unknown export form/);
+  assert.throws(() => valueExports("export declare const a: 1, b: 2;"), /more than one name/);
+  assert.throws(() => valueExports("declare class A {} export { A };"), /does not start its line/);
 });
 
 test("map fills results by index for every item", async () => {

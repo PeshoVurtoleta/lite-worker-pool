@@ -43,7 +43,7 @@ the shipped code.
 | Which path runs is decided per batch as well as per pool. | When the arrays for a bigger batch cannot be had, that batch runs over messages. A look at the pool's mode there can resolve a batch whose item threw, with the results of the batch before. |
 | A transport must declare that it runs `spec.body`; having a message channel is not enough. | A transport with its own copy of the worker body never answers, and `map()` hangs. |
 | The pool is marked busy before the items are copied. | An item's `valueOf` can call `map()` (the inner call hung) or `dispose()`. |
-| The shared arrays are kept and reused. | A new buffer for each batch was not freed within 300 batches. The price: 16 bytes per item of room stay until `dispose()`. |
+| The shared arrays are kept and reused. | A new buffer for each batch was not freed within 300 batches. The price: 16 bytes per item of room stay until `dispose()`, and after the room grows a worker can keep the earlier arrays too. |
 | The counters are allocated before the first worker is started. | A `"shared"` pool that cannot have them would start every worker only to end it again. |
 
 Also in the design: the main thread accepts the end message only for the running shared batch, with that batch's own
@@ -54,7 +54,8 @@ to the end, so a worker that is still alive takes no more items.
 
 On every page, items are copied when `map()` is called (since 1.1.1). On the shared path only: a worker does not return
 to its event loop inside a batch; a worker error after the last item resolves that batch and the next `map()` rejects;
-the shared memory stays held until `dispose()`; the main thread copies the items in and the results out in one piece.
+the shared memory stays held until `dispose()` (after the room grows, a worker can also keep the earlier arrays until its
+engine next collects garbage); the main thread copies the items in and the results out in one piece.
 
 ## 4. Parked
 
@@ -95,10 +96,14 @@ The maintainer chose the counter alone.
 
 ## 7. What nothing sees
 
-- Safari / WebKit: never run.
+- Safari / WebKit: `npm run browser` does not cover it. One run of a small probe on 2026-12-24, Safari 27.2 on macOS
+  27.2.1, passed on an isolated page and on a plain page.
 - Speed: no gate. The prototype's timings were preliminary (shared host) and none is quoted here.
-- Real threads on a host with 2 to 4 cores, and Node versions other than 26 for the shared path's gates.
-- Memory held by a real thread or its message port, and major garbage collections on the shared path.
+- Real threads on a host with 2 or 3 cores. The shared path's gates passed on Node 22, 24 and 26 on one Mac, and on
+  Node 22 in a Linux virtual machine with 4 CPUs on that Mac. Other versions and systems were not run.
+- Memory held by a real thread or its message port: no gate sees it. One thing is known, from a probe: after the room
+  grows, a worker can keep the earlier arrays until its engine next collects garbage.
+- Major garbage collections on the shared path.
 - A transport that does not report a silent thread exit: `map()` hangs, on either path. The transport contract says to
   report it.
 

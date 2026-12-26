@@ -129,7 +129,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-**To insist,** pass `transport: "shared"`: if one of the four conditions above is missing, the constructor throws and names it. **To refuse,** pass `transport: "transfer"`.
+**To insist,** pass `transport: "shared"`: if one of the four conditions above is missing, the constructor throws and names it. **To refuse,** pass `transport: "transfer"`. `"auto"` decides from what the host says and tries no batch first; where shared memory does not reach the workers although the host says so, pass `transport: "transfer"`.
 
 A `"shared"` value on the pool does not promise every batch. If the shared arrays for a batch cannot be allocated, `"auto"` runs that batch over messages, and `"shared"` rejects it (nothing was sent; the pool stays usable).
 
@@ -138,7 +138,7 @@ A `"shared"` value on the pool does not promise every batch. If the shared array
 1. On every page, both paths (since 1.1.1): the items are copied when `map()` is called. Changing your array afterwards does not change the batch.
 2. Shared memory only: a worker does not return to its event loop inside a batch. A timer or promise callback that the transform started waits until that worker runs out of items.
 3. Shared memory only: a worker error that arrives after the last item is done (a timer in the transform that throws, say) does not reject the batch. It resolves, and the next `map()` rejects.
-4. Shared memory only: memory stays held between batches, 16 bytes per item of room. The room grows when a batch needs more, can be larger than your largest batch, and is released by `dispose()`.
+4. Shared memory only: memory stays held between batches, 16 bytes per item of room. The room grows when a batch needs more and can be larger than your largest batch. When the room grows, a worker can keep the earlier arrays until its own engine next collects garbage, and an idle worker does not collect. Until then the pool usually holds up to about twice its room, and more on a host that refuses the larger arrays. `dispose()` frees all of it.
 5. Shared memory only: the main thread copies the items in and the results out, each in one piece.
 
 The counter is a plain atomic ticket counter. The vocabulary and the reference design are Dmitry Vyukov's [bounded MPMC queue](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue); his queue is NOT used here. The design, the rules it keeps and its limits are in [`research/map-counter.md`](./research/map-counter.md).
@@ -148,7 +148,7 @@ The counter is a plain atomic ticket counter. The vocabulary and the reference d
 
 **One transform, bound once.** `createWorkerPool(workerFn)` turns `workerFn` into source text (`.toString()`) inside the worker body, `spec.body`, at construction. Because the body crosses a thread boundary, it cannot close over anything -- it must be self-contained. There is no way to hand a different transform to `map`; a pool IS its transform. Need two transforms? Build two pools.
 
-**The saturating queue.** `map(items)` first copies the items (into a private `Float64Array`, or into the shared array), so changing your array afterwards does not change the batch. Over messages it then seeds each worker with its first item, and every time a worker returns a result the pool hands it the next unassigned index -- until the queue drains. Over shared memory each worker takes the next number itself. Either way a slow item never blocks a fast worker from taking more. `stats().queued` is the count not yet taken and `stats().active` the count being computed; both return to 0 when the batch resolves.
+**The saturating queue.** `map(items)` first copies the items (into a private `Float64Array`, or into the shared array), so changing your array afterwards does not change the batch. Over messages it then seeds each worker with its first item, and every time a worker returns a result the pool hands it the next unassigned index -- until the queue drains. Over shared memory each worker takes the next number itself. Either way a slow item never blocks a fast worker from taking more. `stats().queued` is the count not yet taken and `stats().active` the count taken and not yet counted as done; both return to 0 when the batch resolves.
 
 **The ownership ping-pong (messages).** Each worker owns exactly ONE transferable scratch `ArrayBuffer`, allocated once at pool construction. To dispatch, the main side writes `[index, value]` into the scratch's two `Float64` slots and TRANSFERS the buffer to the worker (transfer moves memory, it does not copy). The worker applies the transform to the value slot and transfers the same buffer back. The main side reads the result, files it under `index`, and immediately reuses that buffer for the next queued item. The buffer count is conserved at exactly `size` -- a buffer always comes to rest back at its worker when the queue drains.
 
@@ -263,7 +263,7 @@ pool.transport: "shared" | "transfer"  // what the pool was built with
 ```
 
 - **`map(items)`** -- `items` is an `ArrayLike<number>` (a plain array or a typed array). Resolves with a `number[]` the length of `items`, `results[i]` === `workerFn(items[i])`. The items are copied when you call it. One batch at a time: a second concurrent `map` rejects. An empty array resolves to `[]`. See [Fail-closed behavior](#fail-closed-behavior) for every rejection path.
-- **`stats()`** -- a cold snapshot (allocates one small object per call). `queued` is items not yet taken (0 when idle), `active` is items being computed, `done` is items finished in the current or last batch. After a throw in a shared batch `active` is an upper bound until the batch rejects. After a batch over messages rejects, `active` keeps its last value, also after `dispose()`.
+- **`stats()`** -- a cold snapshot (allocates one small object per call). `queued` is items not yet taken (0 when idle), `active` is items taken and not yet counted as done, `done` is items finished in the current or last batch. In a shared batch `active` is an upper bound of the items being computed: it can be larger than `size` for a moment, and after a throw until the batch rejects. Once its items are copied and until it settles, `queued + active + done` is the length of the batch. After a batch over messages rejects, `active` keeps its last value, also after `dispose()`.
 - **`dispose()`** -- terminates every worker, detaches every handler, drops the shared memory, and rejects an in-flight batch. Idempotent: a second call is a no-op and never throws.
 
 ### Injecting a transport
@@ -303,7 +303,7 @@ createWorkerPool(workerFn, {
 | minimum worker count       | behavior           | `1` -- floored, never 0 (fail closed).                                   |
 | scratch floor              | behavior           | `16` bytes = two `Float64` slots (index + value); `scratchBytes` floors here. |
 | transport default          | behavior           | `"auto"`.                                                                 |
-| shared room                | behavior           | 16 bytes per item of capacity, kept from batch to batch until `dispose()`. |
+| shared room                | behavior           | 16 bytes per item of capacity, kept from batch to batch until `dispose()`. After the room grows, a worker can keep the earlier arrays until its engine next collects garbage. |
 | batches in flight          | behavior           | `1` -- a second concurrent `map()` rejects.                              |
 
 ---
@@ -433,10 +433,10 @@ A worker takes the next item as soon as it has finished one, so no worker sits i
 
 ## Testing
 
-**186 deterministic `node:test` cases, all pass** (Node 26.8.2): 109 in `test/MapCounter.test.js` for the shared path of `map()`, 61 more for `map()`, 13 for `createWorkerSet` and 3 for a test helper. The torture suites add conservation, ordering and fail-closed errors over a real thread bridge, and retention in-process.
+**194 deterministic `node:test` cases, all pass** (Node 22.23.4, 24.22.1 and 26.8.2): 115 in `test/MapCounter.test.js` for the shared path of `map()`, 61 more for `map()`, 13 for `createWorkerSet`, 1 that compares the typings with the module's exports and 4 for test helpers. The torture suites add conservation, ordering and fail-closed errors over a real thread bridge, and retention in-process.
 
 ```bash
-npm test                # 186 node:test cases, in-process
+npm test                # 194 node:test cases, in-process
 npm run torture         # map() over messages, real threads; retention over the loopback
 npm run torture:shared  # map() over shared memory, 4 real threads; retention in-process
 npm run torture:set     # createWorkerSet over real threads: conservation, isolation, FIFO, respawn; 0 B/op retained over the loopback
@@ -448,7 +448,7 @@ npm run soak            # the same command as npm run torture
 
 **`npm test` and `npm run torture:shared` see different faults**, and each misses some that the other finds. The tests run the real worker text on real shared arrays, one message at a time, in any order they choose, but with no real race. The thread suite has real races but not every order of steps. A release runs both.
 
-The shared suite (`test/torture-shared.mjs`) asserts that every pool in it really ran shared. It covers: every result right over 4 threads; a worker that hears of each batch late, or holds a number across the end of its batch; the counters passing 2^31; a throw; a thread that exits silently; `dispose()` out of an item that never ends; retained memory; and ten controls, each a deliberate break that its gate must catch.
+The shared suite (`test/torture-shared.mjs`) asserts that every pool in it really ran shared. It covers: every result right over 4 threads; a worker that hears of each batch late, or holds a number across the end of its batch; the counters passing 2^31; a throw; a thread that exits silently; `dispose()` out of an item that never ends; retained memory; and ten controls, each a deliberate break that its gate must catch. The limits of the memory gate are checked on plain numbers as well.
 
 The torture suite (`test/torture.mjs`) covers the message path. It runs over a REAL `node:worker_threads` bridge injected through `opts.spawn` (the retention tier over an in-process loopback):
 
@@ -477,7 +477,7 @@ The set-mode suite (`test/torture-set.mjs`) runs over real `node:worker_threads`
 
 It uses three kinds of page: cross-origin isolated (must run shared), not isolated (must run over messages), and one whose Content-Security-Policy forbids Blob workers (everything must end with an error). Each browser runs 21 rows, then 41 controls that must fail for a stated reason. The last run passed on Playwright's Chromium 151 and Firefox 153.0, with `@zakkster/lite-worker` 1.6.1 and with 1.4.0. Exit 0: all held. Exit 1: a failure. Exit 3: a browser content process died under a page, so there is no verdict.
 
-It does not see: Safari / WebKit (no run, so Safari is unproven); a worker script that does not load for another reason than that policy; a window on a screen or a hidden tab; memory; speed; a browser with 1 or 2 cores; two threads that meet in a bad moment other than by chance; a pool made without `size`; in Chromium, `dispose()` of a pool whose worker is still starting is met only by chance and no row asserts it.
+It does not see: Safari / WebKit (the script does not cover it; apart from the script, one run of a small probe on 2026-12-24, Safari 27.2 on macOS 27.2.1, passed on an isolated page and on a plain page); a worker script that does not load for another reason than that policy; a window on a screen or a hidden tab; memory; speed; a browser with 1 or 2 cores; two threads that meet in a bad moment other than by chance; a pool made without `size`; in Chromium, `dispose()` of a pool whose worker is still starting is met only by chance and no row asserts it.
 
 **An early `dispose()` of a pool in Firefox.** Playwright's build of Firefox 153.0 can lose the page's content process when workers are terminated early, also with bare workers and no library; `map()` of one item and then `dispose()` is enough. The same test page, run on 2026-12-23, lost no page in release Firefox 162.0.2 (288 page loads, 192 of them in the four cases that Playwright's build loses) and none in Firefox ESR 153.9.0 (240, 160 of them). That was on one Mac, without a window; other versions and systems were not tried.
 

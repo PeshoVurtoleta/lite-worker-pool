@@ -36,13 +36,23 @@ NOT used here.
   the transform started waits until that worker runs out of items.
 - Shared memory only: a worker error that arrives after the last item is done no longer rejects that batch. It
   resolves, and the next `map()` rejects.
-- Shared memory only: memory stays held between batches, 16 bytes per item of room, until `dispose()`.
+- Shared memory only: memory stays held between batches, 16 bytes per item of room, until `dispose()`. After the room
+  grows, a worker can keep the earlier arrays until its engine next collects garbage.
 - Shared memory only: the main thread copies the items in and the results out, each in one piece.
+- Shared memory only: `stats().active` is items taken and not yet counted as done, an upper bound of the items being
+  computed. It can be larger than `size` for a moment, and after a throw until the batch rejects.
 - On every page, with the default transport: a transform that itself calls `postMessage({ t: "error" })` was ignored
   in 1.1.1. Now it is a worker error: the pool is poisoned and the batch rejects (over shared memory the batch
   resolves if every item was already done when the message arrived).
 - On every page: `workerFn.toString()` also runs when you inject `spawn`. One that throws now fails
   `createWorkerPool`, and no worker is started.
+
+### Fixed
+
+- The typings promised two classes, `Pool` and `WorkerSet`, that the module never exported: `import { Pool }` as a
+  value compiled and then failed at load. Both are now exported as types only, and using them as types works as
+  before. The compiler now refuses these: use as a value; `export { Pool } from` under `isolatedModules` or
+  `verbatimModuleSyntax`; a plain `import { Pool }` under `verbatimModuleSyntax` (use `import type`).
 
 ### Known limit
 
