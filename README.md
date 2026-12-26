@@ -210,7 +210,7 @@ What it guarantees:
   discarded, and its slot frees when the worker replies.
 - **Two completion paths.** `submit()` returns a Promise (one per job, like any async API). `post(i, value, tag)`
   plus the `onSettle(i, tag, ok, value, code)` option creates no Promise and no closure per job, and nothing it
-  creates is kept: `0.00 B/op` retained over the loopback (torture TS5). That gate sees memory that is KEPT, not
+  creates is kept: `< 8 B/op` retained over the loopback (torture TS5). That gate sees memory that is KEPT, not
   memory that is allocated and collected again; over real threads each reply also needs one new `Float64Array`
   view (see "What a job costs in memory" in the design notes).
 - **Codes, not messages:** every error carries `code` -- `LWP_INDEX`, `LWP_ARGUMENT`, `LWP_OPTION`,
@@ -244,7 +244,7 @@ createWorkerPool(workerFn, opts?): Pool
 
 - **`workerFn`** -- the per-item transform `(item: number) => number`. Serialized ONCE into every worker; MUST be self-contained (no closure over module scope, no bare `import`). There is no per-`map` transform.
 - **`opts.size`** -- worker count. Fail-closed: a missing / NaN / negative / zero value floors to `navigator.hardwareConcurrency`, then to 1. Never 0.
-- **`opts.scratchBytes`** -- per-worker scratch byte length. Floors to 16 (two `Float64` slots: index + value). Used by the message path.
+- **`opts.scratchBytes`** -- per-worker scratch byte length. Floors to 16 (two `Float64` slots: index + value). The value is cut to an integer; above 16 that must be a multiple of 8, else `createWorkerPool` throws a `RangeError`. Used by the message path.
 - **`opts.name`** -- pool name, used for worker naming. Default `"lite-worker-pool"`.
 - **`opts.spawn`** -- injectable worker factory `(spec) => PoolWorker`. Defaults to a real lite-worker over a Blob URL. See [Injecting a transport](#injecting-a-transport).
 - **`opts.transport`** -- `"auto"` (default), `"shared"` or `"transfer"`. Any other value, `null` too, throws a `TypeError`. See [Two paths](#two-paths-shared-memory-or-messages).
@@ -299,7 +299,7 @@ createWorkerPool(workerFn, {
 | Value                      | Kind               | Meaning                                                                 |
 | -------------------------- | ------------------ | ----------------------------------------------------------------------- |
 | `VERSION`                  | exported constant  | Package version string, three-place synced with package.json + CHANGELOG. |
-| default worker count       | behavior           | `navigator.hardwareConcurrency` when `size` is not a positive integer.  |
+| default worker count       | behavior           | `navigator.hardwareConcurrency` when `size` is missing, NaN, below 1 or Infinity. |
 | minimum worker count       | behavior           | `1` -- floored, never 0 (fail closed).                                   |
 | scratch floor              | behavior           | `16` bytes = two `Float64` slots (index + value); `scratchBytes` floors here. |
 | transport default          | behavior           | `"auto"`.                                                                 |
@@ -404,9 +404,9 @@ was built as a prototype, measured and parked ([`research/worker-set.md`](./rese
 
 Over messages, the transient per-hop view header is the pool's per-hop cost -- the same one lite-worker's frame pool pays, because a transfer mints a fresh `ArrayBuffer` identity each hop, so the view cannot be cached across the boundary. It is transient garbage, not retained.
 
-The **hard, gated claim is RETENTION**, checked by scripts run by hand (`@zakkster/lite-leak` + `@zakkster/lite-gc-profiler`). No gate output is a FAIL.
+The **hard, gated claim is RETENTION**, checked by scripts run by hand (heap read after forced collections, and `@zakkster/lite-leak`). No gate output is a FAIL.
 
-- **Messages** (`npm run torture`, over an in-process loopback): the per-item dispatch path holds **`< 8 B/op`** retained over 10k dispatch hops, the scratch `byteLength` is unchanged, and after 2048 pool create/dispose cycles at most 16 pools are still uncollected. It does not see garbage collections.
+- **Messages** (`npm run torture`, over an in-process loopback): the per-item dispatch path holds **`< 8 B/op`** retained over 40000 dispatch hops, the scratch `byteLength` is unchanged, and after 2048 pool create/dispose cycles at most 16 pools are still uncollected. It does not see garbage collections.
 - **Shared memory** (`npm run torture:shared`, in-process): **`< 8 bytes` retained per batch** over 40000 batches of 64, and at most 16 of 2048 disposed pools still uncollected. It says nothing about garbage collections, threads or message ports.
 
 </details>
@@ -439,7 +439,7 @@ A worker takes the next item as soon as it has finished one, so no worker sits i
 npm test                # 194 node:test cases, in-process
 npm run torture         # map() over messages, real threads; retention over the loopback
 npm run torture:shared  # map() over shared memory, 4 real threads; retention in-process
-npm run torture:set     # createWorkerSet over real threads: conservation, isolation, FIFO, respawn; 0 B/op retained over the loopback
+npm run torture:set     # createWorkerSet over real threads: conservation, isolation, FIFO, respawn; < 8 B/op retained over the loopback
 npm run gate            # the fast per-item retention gate
 npm run check           # node --check + tsc --strict on the .d.ts
 npm run browser         # Chromium and Firefox, by hand (see below)
@@ -456,8 +456,8 @@ The torture suite (`test/torture.mjs`) covers the message path. It runs over a R
 - **T1 ordering** -- staggered, out-of-order completion; output stays in input index order.
 - **T2 saturation** -- every worker completes `> 0` jobs (no starvation), the queue drains to 0, and `active` returns to 0.
 - **T3 worker-error** -- a transform that throws on one item makes `map()` REJECT within a bounded wait (not resolve, not hang) -- fail-closed, no lost item -- proven over the real bridge.
-- **T6 retention** -- `< 8 B/op` over 10k dispatch hops via `@zakkster/lite-gc-profiler`, scratch `byteLength` stable, and after 2048 create/dispose cycles `@zakkster/lite-leak` `tracker.size()` is at most 16.
-- **T9 controls** -- deliberately-broken variants proving each gate can fail: a misrouting dispatch (conservation), a completion-order collector (ordering), a per-job scratch realloc (retention), and an error-swallowing worker (worker-error). Each exits non-zero when armed; all are OFF in the normal run.
+- **T6 retention** -- `< 8 B/op` retained over 40000 dispatch hops, scratch `byteLength` stable, and after 2048 create/dispose cycles `@zakkster/lite-leak` `tracker.size()` is at most 16.
+- **T9 controls** -- deliberately-broken variants proving each gate can fail: a misrouting dispatch (conservation), a completion-order collector (ordering), a dispatch that keeps one new buffer per job (retention), and an error-swallowing worker (worker-error). Each exits non-zero when armed; all are OFF in the normal run.
 
 A normal `node --expose-gc test/torture.mjs` prints exactly `ok` and exits 0. No gate output is a FAIL.
 
@@ -468,8 +468,8 @@ The set-mode suite (`test/torture-set.mjs`) runs over real `node:worker_threads`
 - **TS2 crash + respawn** -- a thread that exits takes only its worker down; then 50 kill/respawn cycles.
 - **TS3 hung worker** -- a job stuck in the thread shows up in `busySince`; `kill` + `respawn` recover.
 - **TS4 control values** -- reach only their worker and survive respawn.
-- **TS5 retention** -- over the loopback, the `post`/`onSettle` hop at `0.00 B/op` retained (measureOps; it does not see garbage that is collected again), 1000 respawns, and 1024 create/dispose cycles with a finalization residual `<= 16`.
-- **TS9 controls** -- a dropped reply and out-of-order replies both fail TS0; `TORTURE_BREAK=set-drop|set-reorder|set-leak` breaks the real tier (each exits non-zero).
+- **TS5 retention** -- over the loopback, the `post`/`onSettle` hop at `< 8 B/op` retained over 40000 hops (it does not see garbage that is collected again), 1000 respawns, and 1024 create/dispose cycles with a finalization residual `<= 16`.
+- **TS9 controls** -- a dropped reply and out-of-order replies both fail TS0, a hop that keeps one view fails TS5; `TORTURE_BREAK=set-drop|set-reorder|set-leak|set-retain` breaks the real tier (each exits non-zero).
 
 ### In real browsers
 

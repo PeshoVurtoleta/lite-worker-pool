@@ -18,15 +18,16 @@
 //   TS3 hung worker -- busySince(i) exposes a job stuck in the thread; kill(i) fails it, respawn(i)
 //       serves again (the supervisor's recipe).
 //   TS4 control values -- reach the real thread's transform as `ctl`, and survive respawn.
-//   TS5 retention -- the set's own post/onSettle hop allocates < 8 B/op over the loopback
-//       (measureOps); 1000 respawn cycles and CYCLES create/dispose cycles leave a finalization
-//       residual <= RES (the T6 pattern).
+//   TS5 retention -- the set's own post/onSettle hop retains more than -8 and less than 8 B/op
+//       over 40000 hops of the loopback (torture/retention.mjs says why two limits); 1000 respawn
+//       cycles and CYCLES create/dispose cycles leave a finalization residual <= RES (the T6 pattern).
 //   TS9 controls -- each gate, deliberately broken, MUST be caught: a dropped reply (TS0 sees failures
-//       the kill did not cause), replies out of order (TS0 times out), a pinned set (TS5 residual).
+//       the kill did not cause), replies out of order (TS0 times out), a hop that keeps one view (TS5
+//       retention). The two limits of TS5 are checked on numbers as well. A pinned set (TS5 residual)
+//       is caught in the real tier only, by TORTURE_BREAK=set-leak.
 //
-// TORTURE_BREAK=set-drop|set-reorder|set-leak injects the matching break into the REAL tier.
+// TORTURE_BREAK=set-drop|set-reorder|set-leak|set-retain injects the matching break into the REAL tier.
 
-import { measureOps, checkOps } from "@zakkster/lite-gc-profiler";
 import { createWorkerSet, WORKER_STATE } from "../WorkerPool.js";
 import {
   realThreadSetSpawn,
@@ -35,18 +36,20 @@ import {
   makeResidualTracker,
   NOOP_CLEANUP,
 } from "./torture/harness.mjs";
+import { retainedPerOp, judgeRetained } from "./torture/retention.mjs";
 
 const log = (s) => process.stderr.write(s + "\n");
 const BREAK = process.env.TORTURE_BREAK || "";
 const CYCLES = 1024;
 const RES = Math.max(16, (CYCLES / 1000) | 0);
 const __leakSink = [];
+const HOPS = { ops: 40000, warm: 2000 };   // the window of TS5, and of its control in TS9
 
 // Serialized into real threads: self-contained, exact in Float64 for every id used here.
 const fs = (x, ctl) => (ctl.length > 0 ? x * ctl[0] : x * 3 + 1);
 const expect = (x) => x * 3 + 1;
 
-const metrics = { bytesPerOp: 0, leakSize: 0, findings: 0, jobs: 0 };
+const metrics = { bytesPerOp: "n/a", leakSize: "n/a", findings: "n/a", jobs: "n/a" };
 
 function fail(msg) { return new Error(msg); }
 
@@ -249,19 +252,42 @@ async function ts4() {
 }
 
 // ---------------------------------------------------------------------------
-// TS5 -- the set's own hop allocates nothing; nothing outlives dispose().
+// TS5 -- the set's own hop keeps nothing; nothing outlives dispose().
 // ---------------------------------------------------------------------------
-async function ts5() {
+function judgeHops(bytes) {
+  const text = judgeRetained(bytes, "op");
+  if (text !== null) throw fail("TS5: " + text);
+}
+
+// One window of hops, and its verdict. `pin` keeps one view of the reply per hop, which is
+// what the package would keep by mistake.
+async function hopWindow(o) {
   const drv = setLoopbackSpawn(fs);
   let sink = 0;
   const set = createWorkerSet(fs, { size: 1, slots: 2, queue: 4, spawn: drv.factory, onSettle: (i, tag, ok, v) => { sink += v; } });
+  try {
+    await set.ready();
+    const pinned = [];
+    const op = () => {
+      set.post(0, 5, 1);
+      drv.step();
+      if (o.pin) pinned.push(new Float64Array(drv.lastBuf));
+    };
+    const bytes = retainedPerOp(op, o.ops, o.warm);
+    if (!o.quiet) metrics.bytesPerOp = bytes.toFixed(2);
+    if (sink !== 16 * (o.ops + o.warm)) throw fail("TS5: hop results wrong (" + sink + ")");
+    judgeHops(bytes);
+  } finally {
+    set.dispose();
+  }
+}
+
+async function ts5() {
+  await hopWindow({ ...HOPS, pin: BREAK === "set-retain" });
+
+  const drv = setLoopbackSpawn(fs);
+  const set = createWorkerSet(fs, { size: 1, slots: 2, queue: 4, spawn: drv.factory, onSettle: () => {} });
   await set.ready();
-  const op = () => { set.post(0, 5, 1); drv.step(); };
-  const r = measureOps(op, { ops: 10000, warmup: 2000, stabilize: true });
-  const rep = checkOps(r, { maxBytesPerOp: 8 });
-  metrics.bytesPerOp = r.bytesPerOp === null ? 0 : r.bytesPerOp;
-  if (rep.verdict !== "pass") throw fail("TS5: post/onSettle hop " + rep.verdict + " (" + metrics.bytesPerOp.toFixed(2) + " B/op)");
-  if (sink !== 16 * 12000) throw fail("TS5: hop results wrong (" + sink + ")");
   for (let k = 0; k < 1000; k++) {
     await set.respawn(0);
     set.post(0, k, k);
@@ -287,7 +313,7 @@ async function ts5() {
   metrics.findings = findings.length;
   if (live > RES) throw fail("TS5: finalization residual size()=" + live + " > " + RES + " -- a disposed set outlived dispose()");
   if (findings.length) throw fail("TS5: " + findings.length + " leak findings (warnings " + warns.length + ")");
-  log("    TS5: post/onSettle hop " + metrics.bytesPerOp.toFixed(2) + " B/op; 1000 respawns; " +
+  log("    TS5: post/onSettle hop " + metrics.bytesPerOp + " B/op retained over " + HOPS.ops + " hops; 1000 respawns; " +
     CYCLES + " create/dispose cycles, residual " + live + "/" + RES);
 }
 
@@ -300,6 +326,13 @@ async function ts5() {
 async function caughtBy(o) {
   try { return checkStream(await stream({ ...o, timeoutMs: 15000 })); } catch (e) { return e.message; }
 }
+async function caughtText(name, message, run) {
+  let text = null;
+  try { await run(); } catch (e) { text = e.message; }
+  if (text === null) throw fail("TS9 " + name + ": the gate passed -- decorative");
+  if (!message.test(text)) throw fail("TS9 " + name + ": failed for another reason: " + text);
+  log("    TS9 " + name + ": caught -- " + text);
+}
 async function ts9() {
   const drop = await caughtBy({ fault: "drop", at: 777 });
   const reorder = await caughtBy({ fault: "reorder" });
@@ -307,6 +340,16 @@ async function ts9() {
     throw fail("TS9: a TS0 break went unnoticed (drop: " + drop + "; reorder: " + reorder + ")");
   }
   log("    TS9: drop -> " + drop + "; reorder -> " + reorder + " (set-leak: TORTURE_BREAK=set-leak)");
+
+  // The same window as TS5: a short one could fail on its fixed cost alone.
+  await caughtText("a hop that keeps one view", /^TS5: retention gate fail, ([89]\d|1[0-4]\d)\.\d\d bytes/, () => hopWindow({ ...HOPS, pin: true, quiet: true }));
+  // The two limits on numbers written here. torture.mjs T9(c) drives the reading itself below the lower one.
+  await caughtText("a heap that lost the limit", /^TS5: no reading, -8\.00 bytes/, () => judgeHops(-8));
+  await caughtText("a retention that is not a number", /^TS5: no reading, NaN bytes/, () => judgeHops(NaN));
+  await caughtText("a retention of the limit", /^TS5: retention gate fail, 8\.00 bytes/, () => judgeHops(8));
+  for (const bytes of [-7.99, 7.99]) {
+    try { judgeHops(bytes); } catch (e) { throw fail("TS9 " + bytes + " bytes per op must pass: " + e.message); }
+  }
 }
 
 const TIERS = [
@@ -326,7 +369,13 @@ for (const tier of TIERS) {
   }
 }
 
-log("GATE set jobs=" + metrics.jobs + " | alloc=" + metrics.bytesPerOp.toFixed(2) + " B/op" +
+// A run in which TS5 took no reading is not a pass.
+if (!failed && (metrics.bytesPerOp === "n/a" || metrics.leakSize === "n/a")) {
+  log("  FAIL: no memory reading was taken");
+  failed = true;
+}
+
+log("GATE set jobs=" + metrics.jobs + " | retained=" + metrics.bytesPerOp + " B/op" +
   " | leak=size " + metrics.leakSize + "/" + RES + " findings=" + metrics.findings);
 
 if (failed) {

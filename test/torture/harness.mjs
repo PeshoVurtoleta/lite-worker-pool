@@ -8,7 +8,7 @@
 //     transfer. This is what proves conservation/ordering/saturation without a
 //     browser (the seqlock-of-this-package: transfer across a real OS thread).
 //   - syncLoopbackSpawn: a synchronous, iterative in-process worker used by the
-//     retention gate so measureOps can wrap one deterministic dispatch hop, and
+//     retention gate so that one call is one deterministic dispatch hop, and
 //     by the T9 controls so a fault can be injected in plain JS.
 //
 // All scratch a hot loop touches is allocated by the CALLER once, outside the
@@ -121,8 +121,8 @@ export function realThreadSpawn(workerFn, opts) {
 // executed when the caller pumps it via the returned driver's step(). Because the
 // reply is delivered on a later step() rather than reentrantly inside send(), a
 // whole map drains iteratively with no stack recursion -- and each step() is one
-// deterministic dispatch hop measureOps can wrap. `alloc` makes each hop retain a
-// fresh ArrayBuffer (a scratch-reallocation break -> retention gate). `misrouteAt`/
+// deterministic dispatch hop. `alloc` makes each hop retain a
+// fresh ArrayBuffer (a kept buffer per job -> retention gate). `misrouteAt`/
 // `misrouteTo` drop an output (conservation break). A transform throw is reported
 // on onError unless `swallow` is set, in which case the job neither replies nor
 // reports -- the batch hangs (the worker-error control). `clobber` files results
@@ -165,7 +165,7 @@ export function syncLoopbackSpawn(workerFn, opts) {
     f[1] = val;
     if (o.clobber) f[0] = job.state.seq++;
     if (o.misrouteAt !== undefined && (idx | 0) === (o.misrouteAt | 0)) f[0] = o.misrouteTo | 0;
-    if (o.alloc) driver.sink.push(new ArrayBuffer(16)); // retained: reallocation break
+    if (o.alloc) driver.sink.push(new ArrayBuffer(16)); // retained: a kept buffer per job
     driver.lastBuf = buf;
     job.rawHandlers.forEach((fn) => fn(buf));
     return true;

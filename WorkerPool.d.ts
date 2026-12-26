@@ -72,7 +72,7 @@ export interface WorkerPoolOptions {
    * never 0.
    */
   size?: number;
-  /** Scratch buffer byte length per worker. Floors to 16 (two Float64 slots). */
+  /** Scratch buffer byte length per worker. Floors to 16 (two Float64 slots); cut to an integer, which above 16 must be a multiple of 8, else a RangeError. */
   scratchBytes?: number;
   /** Pool name, used for worker naming. Default `"lite-worker-pool"`. */
   name?: string;

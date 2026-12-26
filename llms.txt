@@ -57,7 +57,8 @@ queue is NOT used here.
     - `size?` -- worker count. Fail-closed: a missing/NaN/negative/zero value floors
       to `navigator.hardwareConcurrency`, then to 1. Never 0.
     - `scratchBytes?` -- per-worker scratch byte length. Floors to 16 (two Float64
-      slots: index + value). Used by the message path.
+      slots: index + value). The value is cut to an integer; above
+      16 that must be a multiple of 8, else `createWorkerPool` throws a RangeError. Used by the message path.
     - `name?` -- pool name for worker naming. Default `"lite-worker-pool"`.
     - `transport?` -- `"auto"` (default), `"shared"` or `"transfer"`; any other value,
       null too, throws a TypeError. "auto" is shared when all of: crossOriginIsolated
@@ -165,7 +166,7 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
   items over a real node:worker_threads bridge), T1 ordering (out-of-order
   completion), T2 saturation (no starved worker, queue drains), T3 worker-error (a
   throwing transform makes `map()` REJECT within a bounded wait -- proves it fails
-  closed, never hangs), T6 retention (< 8 B/op over 10k dispatch hops +
+  closed, never hangs), T6 retention (< 8 B/op over 40000 dispatch hops +
   create/dispose leak check), T9 controls (conservation/ordering/retention/
   worker-error gates each proven able to fail). Prints exactly `ok`, exit 0.
   `npm run torture`.
@@ -177,7 +178,7 @@ at its worker when the queue drains, so the buffer count is conserved at exactly
   different faults; a release runs both.
 - test/browser.mjs -- `npm run browser`, by hand: Chromium and Firefox with the
   default factory. Needs LW_PLAYWRIGHT. Not Safari.
-- bench/gc-gate.mjs -- fast release retention gate via @zakkster/lite-gc-profiler. `npm run gate`.
+- bench/gc-gate.mjs -- fast release retention gate (< 8 B/op retained). `npm run gate`.
 - research/map-counter.md -- the design of the shared path and its limits.
 
 License: MIT (c) Zahary Shinikchiev
@@ -201,7 +202,7 @@ It uses messages only; `transport` is not one of its options.
   LWP_ABORTED, LWP_DISPOSED. Abort: a QUEUED job is removed and rejects with the signal's reason (never runs);
   an EXECUTING job rejects at once with LWP_ABORTED (cause = reason), its late result is discarded, its slot
   frees on the worker's reply.
-- `post(i, value, tag) -> boolean` -- no Promise, no closure; 0.00 B/op RETAINED over the loopback (the gate does
+- `post(i, value, tag) -> boolean` -- no Promise, no closure; < 8 B/op RETAINED over the loopback (the gate does
   not see collected garbage; over real threads each reply needs one new view). Completion via onSettle. false =
   not accepted (disposed, not READY, queue full). Throws LWP_INDEX / LWP_ARGUMENT (tag must be a number).
 - Per-worker FIFO: jobs to one worker settle in submission order. A reply out of order takes the worker DOWN

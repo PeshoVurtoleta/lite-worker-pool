@@ -54,6 +54,16 @@ NOT used here.
   before. The compiler now refuses these: use as a value; `export { Pool } from` under `isolatedModules` or
   `verbatimModuleSyntax`; a plain `import { Pool }` under `verbatimModuleSyntax` (use `import type`).
 
+### Fixed (docs and tests; no code change)
+
+- `scratchBytes`: the docs now say that the value is cut to an integer, and that above 16 this must be a multiple of 8,
+  else a `RangeError`, as in 1.1.1.
+- README, "Contract values": the worker count falls back to `navigator.hardwareConcurrency` when `size` is missing, NaN,
+  below 1 or Infinity. It said "not a positive integer", but `1.5` gives one worker.
+- README and llms.txt give the limit of the memory gates, `< 8 B/op` retained, in place of `0.00 B/op`.
+- The memory gates of `npm run torture`, `torture:set` and `gate` could fail with nothing wrong, when the heap ended a
+  little below its start. They now accept a small loss, up to the same 8 bytes per operation, and measure 40,000 operations.
+
 ### Known limit
 
 - Shared memory only: a worker held up while the pool gives out 2^32 more item numbers takes the running batch for

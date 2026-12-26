@@ -13,15 +13,17 @@
 //      drains to 0, and stats().active returns to 0 at completion.
 //   T3 worker-error -- a transform that throws on one item makes map() REJECT
 //      (bounded, no hang) over the real bridge; the item is never silently lost.
-//   T6 retention    -- measureOps over >=10k synchronous dispatch hops shows
-//      < 8 B/op retained; scratch byteLength unchanged; and a
+//   T6 retention    -- 40000 synchronous dispatch hops retain more than -8 and
+//      less than 8 B/op (torture/retention.mjs says why there are two limits);
+//      scratch byteLength unchanged; and a
 //      FINALIZATION residual (lite-leak tracker.size() read after a HARD settle,
 //      the pools tracked but never untracked) stays <= RES over many pool
 //      create/dispose cycles -- a disposed pool that leaked is not collected.
 //   T9 controls     -- each gate above, deliberately broken, MUST be caught:
 //      (a) a misrouting dispatch drops an output -> conservation fails;
 //      (b) a completion-order collector driven through the real pool -> ordering fails;
-//      (c) a scratch that reallocates per job -> retention fails;
+//      (c) a dispatch that keeps one new buffer per job -> retention fails; the two
+//          limits of T6 are checked on numbers as well;
 //      (d) a pool that swallows a worker throw -> map() hangs (bounded wait trips).
 //
 // Proof-of-teardown: set TORTURE_BREAK=conservation|ordering|retention|worker-error|leak
@@ -30,7 +32,6 @@
 // pins every disposed pool so it can never finalize -> the T6 residual gate trips.
 // No output is a FAIL.
 
-import { measureOps, checkOps } from "@zakkster/lite-gc-profiler";
 import { createWorkerPool } from "../WorkerPool.js";
 import {
   realThreadSpawn,
@@ -40,10 +41,12 @@ import {
   makeResidualTracker,
   NOOP_CLEANUP,
 } from "./torture/harness.mjs";
+import { retainedPerOp, judgeRetained } from "./torture/retention.mjs";
 
 const log = (s) => process.stderr.write(s + "\n");
 const BREAK = process.env.TORTURE_BREAK || "";
 const CYCLES = 2048;
+const HOPS = { ops: 40000, warm: 2000 }; // the window of T6, and of its control T9(c)
 
 // Finalization residual ceiling for the T6 pool-retention gate. A cleanly
 // disposed pool is collected (size--); a leaked one is not. Clean runs leave
@@ -71,8 +74,8 @@ async function settleHard() {
 const f = (x) => x * 3 + 1;
 
 const metrics = {
-  leakSize: 0, findings: 0, warnings: 0,
-  bytesPerOp: 0,
+  leakSize: "n/a", findings: "n/a", warnings: "n/a",
+  bytesPerOp: "n/a",
 };
 
 function fail(msg, op) {
@@ -220,37 +223,43 @@ async function t3() {
 }
 
 // ---------------------------------------------------------------------------
-// T6 -- retention: the per-item dispatch loop is allocation-free.
+// T6 -- retention: the per-item dispatch loop keeps nothing.
 // ---------------------------------------------------------------------------
-async function t6() {
-  // Drive the REAL pool dispatch synchronously, one hop per measureOps op, so the
-  // gate measures WorkerPool.js's _dispatch/_onResult path -- not a per-map cost.
-  // The results array is allocated once by map() BEFORE the measured window, so
-  // only the per-hop transient (a view over the returned buffer) can show up, and
-  // that is collected -- a retained per-op allocation would break the 8 B gate.
+function judgeHops(bytes) {
+  const text = judgeRetained(bytes, "op");
+  if (text !== null) throw fail("T6: " + text);
+}
+
+// One window of dispatch hops, and its verdict. `alloc` keeps one new buffer per hop.
+function hopWindow(o) {
+  // Drive the REAL pool dispatch synchronously, one hop per op, so the gate
+  // measures WorkerPool.js's _dispatch/_onResult path -- not a per-map cost.
+  // The items and the results array are allocated once, BEFORE the measured
+  // window. The view over each returned buffer is garbage and is collected; one
+  // that is kept per hop would break the 8 B gate.
   // Collections are not counted: the window is synchronous, GC entries come later.
-  const OPS = 10000;
-  const WARM = 2000;
-  const NN = OPS + WARM + 64;
-  const drv = syncLoopbackSpawn(f, BREAK === "retention" ? { alloc: true } : {});
+  const NN = o.ops + o.warm + 64;
+  const drv = syncLoopbackSpawn(f, o.alloc ? { alloc: true } : {});
   const pool = createWorkerPool(f, { size: 1, spawn: drv.factory, scratchBytes: 16 });
   const items = new Array(NN);
   for (let i = 0; i < NN; i++) items[i] = i;
   pool.map(items).catch(() => {}); // disposed below before it can finish; swallow the reject
-  const op = () => { drv.step(); };
-  const r = measureOps(op, { ops: OPS, warmup: WARM, stabilize: true });
-  const rep = checkOps(r, { maxBytesPerOp: 8 });
-  const scratchBytes = drv.lastBuf ? drv.lastBuf.byteLength : -1;
-  pool.dispose();
-
-  metrics.bytesPerOp = r.bytesPerOp === null ? 0 : r.bytesPerOp;
-
-  if (rep.verdict !== "pass") {
-    throw fail("T6: retention gate " + rep.verdict + " (bytesPerOp=" +
-      (r.bytesPerOp === null ? "n/a" : r.bytesPerOp.toFixed(2)) + ")");
+  try {
+    const bytes = retainedPerOp(() => { drv.step(); }, o.ops, o.warm);
+    if (!o.quiet) metrics.bytesPerOp = bytes.toFixed(2);
+    const scratchBytes = drv.lastBuf ? drv.lastBuf.byteLength : -1;
+    if (scratchBytes !== 16) throw fail("T6: scratch byteLength drifted to " + scratchBytes + " != 16");
+    const done = pool.stats().done;
+    if (done !== o.ops + o.warm) throw fail("T6: the window ran " + done + " hops, not " + (o.ops + o.warm));
+    judgeHops(bytes);
+  } finally {
+    pool.dispose();
   }
-  if (scratchBytes !== 16) throw fail("T6: scratch byteLength drifted to " + scratchBytes + " != 16");
-  log("    T6: " + (r.bytesPerOp === null ? "n/a" : r.bytesPerOp.toFixed(2)) + " B/op over " + OPS + " dispatch hops, scratch " + scratchBytes + " B");
+}
+
+async function t6() {
+  hopWindow({ ...HOPS, alloc: BREAK === "retention" });
+  log("    T6: " + metrics.bytesPerOp + " B/op retained over " + HOPS.ops + " dispatch hops, scratch 16 B");
 
   // Retention across many pool build/tear-down cycles is proven by FINALIZATION,
   // not a counter trick. Each cycle tracks the REAL disposed pool with a shared
@@ -325,21 +334,30 @@ async function t9() {
     if (!broken) throw fail("T9(b): completion-order collector preserved input order through the real pool -- ordering gate decorative");
   }
 
-  // (c) retention: a dispatch that reallocates + retains a buffer per job MUST
-  // fail the same maxBytesPerOp:8 gate T6 relies on.
+  // (c) retention: a dispatch that keeps one new buffer per job MUST fail the gate
+  // of T6, in the same window: a short one could fail on its fixed cost alone. The
+  // reading is also driven below the lower limit, by a window that gives back what was
+  // kept before it, and both limits are checked on numbers.
   {
-    const OPS = 2000;
-    const WARM = 500;
-    const NN = OPS + WARM + 64;
-    const drv = syncLoopbackSpawn(f, { alloc: true });
-    const pool = createWorkerPool(f, { size: 1, spawn: drv.factory });
-    const items = new Array(NN);
-    for (let i = 0; i < NN; i++) items[i] = i;
-    pool.map(items).catch(() => {});
-    const r = measureOps(() => { drv.step(); }, { ops: OPS, warmup: WARM, stabilize: true });
-    const rep = checkOps(r, { maxBytesPerOp: 8 });
-    pool.dispose();
-    if (rep.verdict === "pass") throw fail("T9(c): reallocating-scratch dispatch passed the retention gate -- decorative");
+    const caught = (name, message, run) => {
+      let text = null;
+      try { run(); } catch (e) { text = e.message; }
+      if (text === null) throw fail("T9(c) " + name + ": the gate passed -- decorative");
+      if (!message.test(text)) throw fail("T9(c) " + name + ": failed for another reason: " + text);
+      log("    T9(c) " + name + ": caught -- " + text);
+    };
+    caught("a dispatch that keeps one buffer", /^T6: retention gate fail, ([89]\d|1[0-4]\d)\.\d\d bytes/, () => hopWindow({ ...HOPS, alloc: true, quiet: true }));
+    caught("a window that gives memory back", /^T6: no reading, -([89]\d|1[0-4]\d)\.\d\d bytes/, () => {
+      const kept = [];
+      for (let i = 0; i < HOPS.ops + HOPS.warm; i++) kept.push(new ArrayBuffer(16));
+      judgeHops(retainedPerOp(() => { kept.pop(); }, HOPS.ops, HOPS.warm));
+    });
+    caught("a heap that lost the limit", /^T6: no reading, -8\.00 bytes/, () => judgeHops(-8));
+    caught("a retention that is not a number", /^T6: no reading, NaN bytes/, () => judgeHops(NaN));
+    caught("a retention of the limit", /^T6: retention gate fail, 8\.00 bytes/, () => judgeHops(8));
+    for (const bytes of [-7.99, 7.99]) {
+      try { judgeHops(bytes); } catch (e) { throw fail("T9(c) " + bytes + " bytes per op must pass: " + e.message); }
+    }
   }
 
   // (d) worker-error: a pool whose worker SWALLOWS a transform throw (no error,
@@ -387,10 +405,16 @@ for (const tier of TIERS) {
   }
 }
 
+// A run in which T6 took no reading is not a pass.
+if (!failed && (metrics.bytesPerOp === "n/a" || metrics.leakSize === "n/a")) {
+  log("  FAIL: no memory reading was taken");
+  failed = true;
+}
+
 log(
   "GATE leak=size " + metrics.leakSize + "/" + RES + " findings=" + metrics.findings +
   " warnings=" + metrics.warnings +
-  " | gc not measured (see T6) | alloc=" + metrics.bytesPerOp.toFixed(2) + " B/op"
+  " | gc not measured (see T6) | retained=" + metrics.bytesPerOp + " B/op"
 );
 
 if (failed) {
