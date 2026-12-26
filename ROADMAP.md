@@ -28,7 +28,7 @@ credit Leslie Lamport's SPSC ring (1983) and Paul Adenot's `ringbuf.js`.
 
 ## Settled
 
-Ruled by the maintainer on 2026-12-22 (details under "Decisions" below):
+Ruled by the maintainer, S-D1 to S-D3 on 2026-12-22 (details under "Decisions" below):
 
 - **S-D1** Row 2 of the table below, `createWorkerSet` over lanes, is PARKED.
   Reopen only on a new mechanism.
@@ -40,9 +40,11 @@ Ruled by the maintainer on 2026-12-22 (details under "Decisions" below):
 - The peer range stays `@zakkster/lite-worker` ^1.4.0: nothing that ships needs
   `mailbox()` (1.5.0).
 
-S-D4 stays open.
+- **S-D4** A pull-mode set (jobs keep arriving, any free worker takes the next)
+  is wanted: a new, opt-in mode beside `createWorkerSet`, which still never
+  steals. Not before lite-worker releases `mpmc()`. Confirmed 2026-12-26.
 
-## Track S -- SharedArrayBuffer transport (row 1 built, row 2 parked)
+## Track S -- SharedArrayBuffer transport (row 1 built, row 2 parked, row 3 planned)
 
 **Sequencing (maintainer, 2026-10-18):** the lite-signal 1.6.0 release has the highest
 priority. Track S does not start before it ships, and it is blocked on lite-worker
@@ -71,13 +73,13 @@ Applying `../LiteWorker/RESEARCH.md` section 3 (pick the weakest structure
 that covers the topology):
 
 Status 2026-12-26: row 1 is built and part of 1.2.0, row 2 is PARKED (E12),
-row 3 is not proposed.
+row 3 is planned, after lite-worker's `mpmc()` is released (S-D4).
 
 | Mode | Topology | Structure | Why not Vyukov MPMC here |
 |---|---|---|---|
 | `map(items)` | a fixed batch of K items -> any of N workers | an **atomic ticket counter**: a ticket is taken by compare-exchange over a shared `Float64Array` of items; results written by index into a shared results array; a done counter | The batch is known up front, so there is nothing to enqueue. A counter needs no per-cell protocol. |
 | `createWorkerSet` submit / post | targeted job -> worker i; result worker i -> main | **one SPSC lane per worker, per direction** (lite-worker `mailbox()`) | Placement is fixed and stealing is forbidden, so each end has exactly one claimant. Per-worker FIFO (E8) is the lane order itself. |
-| (hypothetical) pull-mode service set | streaming jobs -> any free worker | **Vyukov bounded MPMC**, with recovery | This is the one mode his queue exists for. It contradicts "never steals" and needs the death recovery in `../LiteWorker/RESEARCH.md` 4.1. Not proposed. |
+| (planned) pull-mode service set | streaming jobs -> any free worker | **Vyukov bounded MPMC**, with recovery | This is the one mode his queue exists for. It is a mode of its own, since `createWorkerSet` never steals, and it needs the death recovery in `../LiteWorker/RESEARCH.md` 4.1. |
 
 ### Failure contract (must not regress)
 
@@ -136,6 +138,9 @@ REPORTED tier:
 4. DONE (1.2.0): the ticket counter in `map()`, its ADR
    (research/map-counter.md), its gates and docs. The counter needs no
    `mailbox()`, so the peer range stays.
+5. WAITS for a lite-worker release with `mpmc()`: the pull-mode set (S-D4). First
+   a research burst with a proposal: API, what happens to the jobs of a dead
+   worker, pages without isolation, the peer range. No code before its ruling.
 
 ## Decisions
 
@@ -150,5 +155,7 @@ REPORTED tier:
   2026-12-22: "Research both next", the ticket counter beside two items in
   flight over messages. RULED later on 2026-12-22, after that research:
   "Counter only".
-- **S-D4** OPEN. Whether a pull-mode service set (the true Vyukov MPMC use) is
-  ever wanted. Today's answer in README is no: the set never steals.
+- **S-D4** Whether a pull-mode service set (the true Vyukov MPMC use) is ever
+  wanted. RULED: yes, as a new opt-in mode, after lite-worker releases `mpmc()`
+  (maintainer, 2026-10-18 as M-D2a in `../LiteWorker/ROADMAP.md`, confirmed
+  here 2026-12-26). `createWorkerSet` stays as it is: it never steals.
